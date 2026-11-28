@@ -3,7 +3,7 @@ import {parseMinerUZip,parsePdfWithMinerU} from './app/mineru.mjs';
 import {listWidgetLibrary,fetchPhetWidget,importLocalWidget,saveEmbedWidget,deleteLocalWidget} from './app/widget-library.mjs';
 import {getCacheStats,clearCache,listAssetGroups,deleteAssets} from './app/cache-store.mjs';
 import {materialContext,writeMaterial} from './app/materials.mjs';
-import {listQuestionBank, readQuestionQuestions, readQuestionSheet, saveQuestionSheet} from './app/question-bank.mjs';
+import {deleteQuestionSheet, listQuestionBank, readQuestionQuestions, readQuestionSheet, saveQuestionSheet} from './app/question-bank.mjs';
 import {parseQuestions} from './tools/question-parse.mjs';
 import {editorPreviewHtml} from './app/editor-preview.mjs';
 import {notesDocument} from './tools/notes.mjs';
@@ -22,6 +22,9 @@ import {
   buildHybridSkeleton,
   buildPromptSlotBudgets,
   enforceHybridBudgetsAndSplit,
+  parseRequestedPageCount,
+  resizeSkeleton,
+  ANTI_OVERLAP_CSS,
   buildTemplateSkinCss,
   isUserTemplatePack,
 } from './src/template-hybrid.mjs';
@@ -41,6 +44,11 @@ const packs = path.join(root, 'packs');
 const port = Number(process.env.PORT || 5178);
 let origin;
 const drafts = new Map();
+let lastDeckWrite = Promise.resolve();
+function queueDeckWrite(write) {
+  lastDeckWrite = lastDeckWrite.then(write, write);
+  return lastDeckWrite;
+}
 const read = file => fs.readFile(file, 'utf8');
 const json = async file => JSON.parse((await read(file)).replace(/^\uFEFF/, ''));
 function requireValue(ok, message) {
@@ -107,7 +115,7 @@ async function render(deck, check = false, tweakWarnings, annotate = false) {
     await Promise.all([file,out].map(p => fs.rm(p,{force:true})));
   }
 }
-const assets = {'/mammoth.browser.min.js':['../node_modules/mammoth/mammoth.browser.min.js','text/javascript'], '/block-rules.mjs':['block-rules.mjs','text/javascript'], '/edit.mjs':['edit.mjs','text/javascript'], '/template-switch.mjs':['template-switch.mjs','text/javascript'], '/tweak-inspector.mjs':['tweak-inspector.mjs','text/javascript'], '/template-library.mjs':['template-library.mjs','text/javascript'], '/tour.mjs':['tour.mjs','text/javascript'], '/':['index.html','text/html'], '/app.js':['app.js','text/javascript'], '/app.css':['app.css','text/css']};
+const assets = {'/mammoth.browser.min.js':['../node_modules/mammoth/mammoth.browser.min.js','text/javascript'], '/block-rules.mjs':['block-rules.mjs','text/javascript'], '/edit.mjs':['edit.mjs','text/javascript'], '/template-switch.mjs':['template-switch.mjs','text/javascript'], '/tweak-inspector.mjs':['tweak-inspector.mjs','text/javascript'], '/template-library.mjs':['template-library.mjs','text/javascript'], '/tour.mjs':['tour.mjs','text/javascript'], '/popover-manager.mjs':['popover-manager.mjs','text/javascript'], '/launchpad.mjs':['launchpad.mjs','text/javascript'], '/formula-editor.mjs':['formula-editor.mjs','text/javascript'], '/':['index.html','text/html'], '/app.js':['app.js','text/javascript'], '/app.css':['app.css','text/css']};
 const server = http.createServer(async (req,res) => {
   let materialUsage = [];
   const send = (value,type='application/json') => {
@@ -129,13 +137,52 @@ const server = http.createServer(async (req,res) => {
       return send({ok:true});
     }
     if (route === '/api/templates' && req.method === 'DELETE') {
-      return send(await deleteTemplate(root, url.searchParams.get('id')));
+      return send(await queueDeckWrite(() => deleteTemplate(root, url.searchParams.get('id'))));
     }
     if (route === '/api/widget-library' && req.method === 'DELETE') {
       return send(await deleteLocalWidget(path.join(root, 'app-data', 'widgets'), url.searchParams.get('id')));
     }
+    if (route === '/api/question-bank' && req.method === 'DELETE') {
+      requireValue(url.searchParams.get('file'), '缺少题单文件名');
+      return send(await deleteQuestionSheet(questionsDir, String(url.searchParams.get('file'))));
+    }
+    if (route === '/api/deck' && req.method === 'DELETE') {
+      const delName = id(url.searchParams.get('name'));
+      const PROTECTED_DECKS = new Set(['cinema', 'cinema-gougu', 'erci', 'gougu', 'imported-demo', 'jiangping', 'tixi', 'yicihanshu']);
+      requireValue(!PROTECTED_DECKS.has(delName.toLowerCase()), '系统内置示例课件不可删除');
+      const delFile = path.join(examples, delName + '.deck.json');
+      await queueDeckWrite(async () => {
+        await fs.rm(delFile, { force: true });
+        await fs.rm(delFile + '.prev', { force: true }).catch(() => {});
+        for (const [token, draft] of drafts) {
+          if (draft.name === delName) drafts.delete(token);
+        }
+      });
+      return send({ ok: true, deleted: delName });
+    }
     requireValue(post || req.method === 'GET','操作无效');
     if (!post && route === '/api/health') return send({ ok: true, app: 'course-kit' });
+    if (!post && route === '/katex.min.js') {
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      return send(await read(path.join(root,'node_modules','katex','dist','katex.min.js')),'text/javascript');
+    }
+    if (!post && route.startsWith('/vendor/mathlive/')) {
+      const rel = route.slice('/vendor/mathlive/'.length);
+      requireValue(/^(?:mathlive\.min\.mjs|mathlive-fonts\.css|mathlive-static\.css|fonts\/[\w-]+\.woff2)$/.test(rel), '资源路径无效');
+      const full = path.join(root, 'node_modules', 'mathlive', ...rel.split('/'));
+      const mime = rel.endsWith('.mjs') ? 'text/javascript; charset=utf-8'
+        : rel.endsWith('.css') ? 'text/css; charset=utf-8'
+        : 'font/woff2';
+      res.setHeader('Cache-Control', 'private, max-age=86400');
+      return send(await fs.readFile(full), mime);
+    }
+    if (!post && route.startsWith('/vendor/vanilla-colorful/')) {
+      const rel = route.slice('/vendor/vanilla-colorful/'.length);
+      requireValue(/^(?:hex-color-picker\.js|lib\/[\w/-]+\.js)$/.test(rel) && !rel.includes('..'), '资源路径无效');
+      const full = path.join(root, 'node_modules', 'vanilla-colorful', ...rel.split('/'));
+      res.setHeader('Cache-Control', 'private, max-age=86400');
+      return send(await fs.readFile(full), 'text/javascript; charset=utf-8');
+    }
     if (!post && Object.hasOwn(assets,route)) {
       const [file,type] = assets[route];
       if (type === 'text/html') {
@@ -442,7 +489,7 @@ const server = http.createServer(async (req,res) => {
         const refFile = path.join(root, 'references', refSlug, 'reference.json');
         const ref = await json(refFile).catch(() => null);
         if (ref) {
-          if (!userTpl && mode !== 'homework') mapped = mapStructure(ref.structure, pack);
+          if (!userTpl && mode !== 'homework') mapped = mapStructure(ref.structure, pack).slice(0, 12);
           css = paletteCss(ref.palette);
           const file = ref.background?.file;
           if (ref.background?.kind === 'photo' && /^background\.(?:png|jpe?g|webp|gif)$/i.test(file)) {
@@ -455,13 +502,17 @@ const server = http.createServer(async (req,res) => {
       const layoutIds = mode === 'homework'
         ? buildHomeworkSkeleton(input.questionCount)
         : (types.find((type) => type.id === input.lessonType) || types[0]).pages;
-      const skeleton = userTpl
+      let skeleton = userTpl
         ? buildHybridSkeleton(rawPack, layoutIds, mode)
         : (mapped || layoutIds
             .filter((layout) => pack.layouts.some((item) => item.id === layout))
             .map((layout) => ({ layout })));
       if (!skeleton.length) throw Error('模板包里没有可用的页型');
-      if (userTpl) input.slotBudgets = buildPromptSlotBudgets(skeleton, pack);
+      const requestedPages = mode === 'lesson' ? parseRequestedPageCount(input.pageCount, input.brief) : null;
+      if (requestedPages && requestedPages !== skeleton.length) {
+        skeleton = resizeSkeleton(skeleton, requestedPages, pack);
+      }
+      if (userTpl || mode === 'lesson') input.slotBudgets = buildPromptSlotBudgets(skeleton, pack);
       const deck = await generateDeck(input, pack, skeleton, context.suffix);
       if (userTpl) {
         deck.pages = deck.pages.map((p, idx) => ({
@@ -469,10 +520,11 @@ const server = http.createServer(async (req,res) => {
           ...(skeleton[idx]?.fidelityLayout ? { fidelityLayout: skeleton[idx].fidelityLayout } : {}),
           ...(skeleton[idx]?.elasticLayout ? { elasticLayout: skeleton[idx].elasticLayout } : {}),
         }));
-        deck.pages = enforceHybridBudgetsAndSplit(deck.pages, pack);
         const skinCss = buildTemplateSkinCss(rawPack, root, input.referenceData?.palette);
         if (skinCss) css = skinCss;
       }
+      deck.pages = enforceHybridBudgetsAndSplit(deck.pages, pack);
+      css = [css, ANTI_OVERLAP_CSS].filter(Boolean).join('\n');
       if (materialUsage.length) deck.materialUsage=materialUsage;
       const bookUsed = materialUsage.find((u) => u.kind === 'book');
       if (bookUsed && bookUsed.usedChars > 0) {
@@ -510,16 +562,24 @@ const server = http.createServer(async (req,res) => {
         return send({deck,pack:await packFor(deck)});
       }
       const deck = await body(req);
-      await validate(deck);
-      const temp = file + '.' + crypto.randomUUID();
-      try {
-        // 保留上一版，误删/改坏时能从 .prev 找回
-        await fs.copyFile(file, file + '.prev').catch((e) => {
-          if (e?.code !== 'ENOENT') console.warn('[deck] 写入 .prev 备份失败:', e.message);
-        });
-        await fs.writeFile(temp,JSON.stringify(deck,null,2)+'\n',{flag:'wx'});
-        await renameRetry(temp,file);
-      } finally { await fs.rm(temp,{force:true}); }
+      await queueDeckWrite(async () => {
+        await validate(deck);
+        const pageThemes = new Set(deck.pages.map(page => page.theme).filter(theme =>
+          typeof theme === 'string' && theme.startsWith('pack:')));
+        for (const theme of pageThemes) {
+          // 仍校验模板 ID 合法性防止路径穿越；若模板目录已删除则允许保存并在渲染时优雅回退默认主题
+          id(theme.slice(5));
+        }
+        const temp = file + '.' + crypto.randomUUID();
+        try {
+          // 保留上一版，误删/改坏时能从 .prev 找回
+          await fs.copyFile(file, file + '.prev').catch((e) => {
+            if (e?.code !== 'ENOENT') console.warn('[deck] 写入 .prev 备份失败:', e.message);
+          });
+          await fs.writeFile(temp,JSON.stringify(deck,null,2)+'\n',{flag:'wx'});
+          await renameRetry(temp,file);
+        } finally { await fs.rm(temp,{force:true}); }
+      });
       return send({ok:true});
     }
     if (post && route === '/api/draft') {

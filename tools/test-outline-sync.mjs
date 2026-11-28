@@ -29,6 +29,9 @@ export async function checkOutlineSync(root, output) {
     for (const dir of ['pages','images']) cpSync(path.join(root,'examples',dir),path.join(output,dir),{recursive:true});
     await page.route('http://editor.test/**', route => {
       const {pathname} = new URL(route.request().url());
+      if (pathname === '/katex.min.js') {
+        return route.fulfill({path:path.join(root,'node_modules','katex','dist','katex.min.js'),contentType:'text/javascript'});
+      }
       if (pathname === '/api/preview') {
         previews++;
         return route.fulfill({contentType:'text/html',body:editorPreviewHtml(draftHtml)});

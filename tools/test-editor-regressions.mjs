@@ -37,7 +37,8 @@ export async function checkEditorRegressions() {
       meta: {title: '回归测试'},
       pages: [
         {
-          layout: 'context', kicker: '情境', title: '回归测试一页', question: '为什么会这样', note: '备注一行',
+          layout: 'context', kicker: '情境', title: '回归测试一页', scene: '公式 $\\frac{a}{b}$ 与 $$x^2 + 1$$',
+          question: '为什么会这样', note: '备注一行',
           background: 'images/sample.png',
         },
         {
@@ -149,6 +150,7 @@ export async function checkEditorRegressions() {
     check(!(await overview()), 'A3 编辑中 Esc 不应切总览');
 
     // A4 编辑提交后全屏 Esc
+    const preEditSrc = await page.locator('#frame').getAttribute('src');
     check(await enterEdit('kicker'), 'A4 应能进入编辑');
     // 编辑态默认光标在末尾：先全选再输入，验证"整段替换"也能提交
     await frame().evaluate(() => {
@@ -168,6 +170,7 @@ export async function checkEditorRegressions() {
       await page.waitForTimeout(300);
     }
     equal(edited, '改后的栏目', 'A4 回车应提交字段');
+    await page.waitForFunction((src) => document.querySelector('#frame').getAttribute('src') !== src, preEditSrc);
     await page.locator('#pFull').click();
     await page.waitForTimeout(300);
     await dispatchEsc();
@@ -315,16 +318,180 @@ export async function checkEditorRegressions() {
     check(/^第 9 页/.test(finalState[1] || ''), 'F3 连点后编辑面板应停在第 9 页');
     equal(finalState[2], 8, 'F3 连点后预览画面应停在第 9 页');
 
-    // F4 改字标脏后切页必须重新提交草稿
+    // F4 草稿和后备预览分别挂起时，当前画布都可以切页
     const titleBox = page.locator('#fields textarea[name="title"]').first();
-    await titleBox.fill('脏编辑测试标题');
-    await page.locator('#pages .row[data-index="0"] button').first().click();
-    await page.frameLocator('#frame').locator('#p1.active').waitFor({ timeout: 10000 });
-    await page.waitForFunction(() => true);
-    const p9Text = await frame().evaluate(() => document.querySelector('#p9')?.textContent || '');
-    check(p9Text.includes('脏编辑测试标题'), 'F4 脏编辑切页后预览应包含最新内容');
-    check(draftCount >= 1, 'F4 有未提交改动时切页应触发草稿重渲染');
+    let releaseDraft;
+    const draftGate = new Promise((resolve) => { releaseDraft = resolve; });
+    const draftUrl = '**/api/draft?*';
+    let releaseBuffer;
+    const bufferGate = new Promise((resolve) => { releaseBuffer = resolve; });
+    const bufferUrl = '**/api/preview?*';
+    const oldPreview = await page.locator('#frame').getAttribute('src');
+    const delayDraft = async (route) => {
+      await draftGate;
+      await route.continue().catch(() => {}); // 草稿请求可能在编辑期间被新请求取代
+    };
+    const delayBuffer = async (route) => { await bufferGate; await route.continue().catch(() => {}); };
+    await page.route(draftUrl, delayDraft);
+    await page.route(bufferUrl, delayBuffer);
+    try {
+      await titleBox.fill('脏编辑测试标题');
+      await page.locator('#pages .row[data-index="0"] button').first().click();
+      await page.frameLocator('#frame').locator('#p1.active').waitFor({timeout: 1600});
+      releaseDraft();
+      await page.locator('#frameBuffer').waitFor({state:'attached'});
+      await page.locator('#pNext').click();
+      await page.frameLocator('#frame').locator('#p2.active').waitFor({timeout: 1600});
+      equal(await page.locator('#pages .row.selected').getAttribute('data-index'), '1', 'F4 后备预览未就绪时右箭头应同步大纲');
+    } finally {
+      releaseDraft();
+      releaseBuffer();
+      await page.unroute(draftUrl, delayDraft);
+      await page.unroute(bufferUrl, delayBuffer);
+    }
+    await page.waitForFunction((src) => document.querySelector('#frame').getAttribute('src') !== src, oldPreview);
+    check((await page.frameLocator('#frame').locator('#p9').textContent()).includes('脏编辑测试标题'), 'F4 新预览应包含最新内容');
+    equal(await page.frameLocator('#frame').locator('.slide.active').getAttribute('data-index'), '2', 'F4 新预览应留在最后选中的页');
+    equal(draftCount, 1, 'F4 只有文字修改会触发草稿重渲染，切页不应提交新草稿');
     page.off('request', onReq);
+
+    // 使用实际用户的弹窗编辑路径，旧用例仍覆盖就地编辑的键盘行为。
+    const canvasPage = await browser.newPage({viewport: {width: 1440, height: 900}, reducedMotion: 'reduce'});
+    canvasPage.setDefaultTimeout(10000);
+    await canvasPage.addInitScript(() => Object.defineProperty(navigator, 'webdriver', {value: false}));
+    canvasPage.on('pageerror', (error) => errors.push(error.message));
+    await canvasPage.goto(origin);
+    await canvasPage.locator('#lpEnterEditor').click();
+    await canvasPage.locator('#launchpad').waitFor({state:'hidden'});
+    const canvas = canvasPage.frameLocator('#frame');
+    const canvasField = canvas.locator('#p1.active [data-ck-f="scene"]');
+    const textPopover = canvasPage.locator('#canvasEditPopover');
+    const popInput = textPopover.locator('textarea');
+    const done = textPopover.getByRole('button', {name: '完成', exact: true});
+    await canvas.locator('html[data-ck-edit]').waitFor({state:'attached'});
+    await canvasField.locator('.katex').first().waitFor();
+    // 旧预览只提供排版后的文字，编辑框仍应从课件数据读取公式。
+    await canvasField.evaluate((field) => field.removeAttribute('data-ck-source'));
+    await canvasField.dblclick();
+    await popInput.waitFor();
+    equal(await popInput.inputValue(), deck.pages[0].scene, 'F5 旧预览中的公式字段应显示原始 LaTeX');
+
+    let releaseCanvasDraft;
+    const canvasDraftGate = new Promise((resolve) => { releaseCanvasDraft = resolve; });
+    const holdCanvasDraft = async (route) => {
+      await canvasDraftGate;
+      await route.continue().catch(() => {});
+    };
+    await canvasPage.route(draftUrl, holdCanvasDraft);
+    try {
+      await popInput.fill('前文 ');
+      await textPopover.getByRole('button', {name:'常用公式'}).click();
+      await textPopover.getByRole('button', {name:'根号', exact:true}).click();
+      await canvasField.locator('annotation').filter({hasText:'\\sqrt{x}'}).waitFor({state:'attached', timeout:1600});
+      equal(await popInput.inputValue(), '前文 $\\sqrt{x}$', 'F5 根号快捷项应在当前字段实时排版并保留可编辑的 LaTeX');
+      await popInput.fill('');
+      await done.click();
+      equal(await canvasField.textContent(), '', 'F5 清空文字后画布保持空白');
+
+      await canvasPage.locator('#dockText').click();
+      const freeText = canvas.locator('#p1.active .free-block').filter({hasText:'新文字'});
+      await freeText.waitFor({timeout:1600});
+      check(await freeText.isVisible(), 'F6 后台草稿挂起时可插入自由文字');
+      const miniBar = canvasPage.locator('#canvasMiniBar');
+      await miniBar.getByRole('button', {name:'删除', exact:true}).click();
+      await freeText.waitFor({state:'detached', timeout:1600});
+      equal(await freeText.count(), 0, 'F6 后台草稿挂起时可删除自由文字');
+
+      await canvasPage.locator('#dockText').click();
+      await freeText.waitFor({timeout:1600});
+      await miniBar.getByRole('button', {name:'编辑', exact:true}).click();
+      await popInput.fill('$$a^2 + b^2 = c^2$$');
+      const freeFormula = canvas.locator('#p1.active .free-block .katex-display');
+      await freeFormula.waitFor({timeout:1600});
+      check(await freeFormula.isVisible(), 'F6 后台草稿挂起时可插入并排版公式');
+      await textPopover.getByRole('button', {name:'常用公式', exact:true}).click();
+      await popInput.evaluate((input) => input.setSelectionRange(input.value.length, input.value.length));
+      await textPopover.getByRole('button', {name:'角/度', exact:true}).click();
+      const angleAnnotation = canvas.locator('#p1.active .free-block annotation').filter({hasText:'\\angle A = 90^\\circ'});
+      await angleAnnotation.waitFor({state:'attached', timeout:1600});
+      equal(await popInput.inputValue(), '$$a^2 + b^2 = c^2$$$\\angle A = 90^\\circ$', 'F6 角度快捷项应在自由公式块实时排版');
+      await done.click();
+
+      await canvas.locator('#p1.active [data-ck-f="title"]').click();
+      await miniBar.getByRole('button', {name:'入场动效'}).click();
+      const motionPopover = canvasPage.locator('#canvasEditPopover');
+      await motionPopover.getByText('实时生效').waitFor();
+      // 在返回主界面的首帧检查，避免关闭动画的定时器掩盖浮层残留。
+      await canvasPage.evaluate(() => {
+        const root = document.body;
+        window.launchpadMotionDisplay = new Promise((resolve) => {
+          const observer = new MutationObserver(() => {
+            if (!root.classList.contains('in-launchpad')) return;
+            observer.disconnect();
+            resolve(getComputedStyle(document.getElementById('canvasEditPopover')).display);
+          });
+          observer.observe(root, {attributes:true, attributeFilter:['class']});
+        });
+      });
+      await canvasPage.locator('#brandHome').click();
+      check(await canvasPage.locator('#launchpad').isVisible(), 'F7 返回主界面后应显示启动页');
+      equal(await canvasPage.evaluate(() => window.launchpadMotionDisplay), 'none', 'F7 主界面首帧不应显示正在收起的入场动效面板');
+      check(await miniBar.isHidden(), 'F7 返回主界面后应立即收起元素工具条');
+      await canvasPage.locator('#lpEnterEditor').click();
+      await canvasPage.locator('#launchpad').waitFor({state:'hidden'});
+      check(await miniBar.isHidden(), 'F7 重进工作台后工具条保持收起');
+      check(await motionPopover.isHidden(), 'F7 重进工作台后入场动效面板保持收起');
+
+      await canvasPage.locator('#pNext').click();
+      await canvas.locator('#p2.active').waitFor({timeout:1600});
+      equal(await canvasPage.locator('#pages .row.selected').getAttribute('data-index'), '1', 'F7 返回工作台后右箭头仍同步大纲');
+      await canvasPage.locator('#pPrev').click();
+      await canvas.locator('#p1.active').waitFor({timeout:1600});
+
+      await canvasPage.locator('#dockText').click();
+      await freeText.waitFor({timeout:1600});
+      await freeText.evaluate((block) => {
+        const under = block.parentElement?.querySelector('.free-block:has(.katex-display)');
+        if (under) {
+          Object.assign(block.style, {
+            left: under.style.left, top: under.style.top,
+            width: under.style.width, height: under.style.height, zIndex: '20',
+          });
+        }
+      });
+      await canvas.locator('#p1.active .free-block[data-ck-selected]').filter({hasText:'新文字'}).waitFor();
+      const box = await freeText.boundingBox();
+      await canvasPage.keyboard.down('Alt');
+      try {
+        await canvasPage.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+        await canvas.locator('#p1.active .free-block[data-ck-selected] .katex-display').waitFor({timeout:1600});
+        await canvasPage.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+      } finally {
+        await canvasPage.keyboard.up('Alt');
+      }
+      await canvas.locator('#p1.active .free-block[data-ck-selected]').filter({hasText:'新文字'}).waitFor({timeout:1600});
+      check(true, 'F8 Alt 点击可在被遮挡的公式和上层文字之间循环选取');
+    } finally {
+      releaseCanvasDraft();
+      await canvasPage.unroute(draftUrl, holdCanvasDraft);
+    }
+
+    await canvasPage.locator('#save').click();
+    await canvasPage.waitForFunction(() => document.querySelector('#status').textContent === '已保存');
+    const canvasSaved = JSON.parse(readFileSync(fixture, 'utf8'));
+    equal(canvasSaved.pages[0].scene, '', 'F5 空白字段应写入存档');
+    check(canvasSaved.pages[0].freeBlocks.some((block) => block.text === '$$a^2 + b^2 = c^2$$$\\angle A = 90^\\circ$'), 'F6 插入的角度公式写入存档');
+    await canvasPage.reload();
+    const savedAngle = canvas.locator('#p1.active .free-block annotation').filter({hasText:'\\angle A = 90^\\circ'});
+    await savedAngle.waitFor({state:'attached'});
+    const exported = await canvasPage.request.get(origin + '/api/export?name=regress');
+    check(exported.ok() && (await exported.text()).includes('>\\angle A = 90^\\circ</annotation>'), 'F6 导出的自由公式块应保留公式排版');
+    await canvasField.waitFor({state:'attached'});
+    equal(await canvasField.textContent(), '', 'F5 重新打开课件后清空的字段仍为空');
+    await canvasField.dblclick();
+    await popInput.waitFor();
+    equal(await popInput.inputValue(), '', 'F5 清空的画布字段可再次打开编辑');
+    await canvasPage.close();
 
     equal(errors.length, 0, '页面不应有脚本错误：' + errors.slice(0, 2).join(' | '));
     console.log('editor.regressions passed: ' + assertions);

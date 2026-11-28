@@ -109,6 +109,7 @@ export function validTweak(tweak) {
   if (tweak.targetKey !== undefined && (typeof tweak.targetKey !== 'string' || !/^[0-9a-f]{8}$/.test(tweak.targetKey))) return false;
   if (tweak.hidden !== undefined && typeof tweak.hidden !== 'boolean') return false;
   if (tweak.fontSize !== undefined && (!Number.isSafeInteger(tweak.fontSize) || tweak.fontSize < 12 || tweak.fontSize > 120)) return false;
+  if (tweak.fontFamily !== undefined && (typeof tweak.fontFamily !== 'string' || (tweak.fontFamily !== '' && !['song', 'yahei', 'kai', 'hei', 'fangsong', 'mono'].includes(tweak.fontFamily)))) return false;
   if (tweak.color !== undefined && (typeof tweak.color !== 'string' || (tweak.color !== '' && !/^#[0-9a-fA-F]{6}$/.test(tweak.color)))) return false;
   if (tweak.align !== undefined && (typeof tweak.align !== 'string' || (tweak.align !== '' && !['left', 'center', 'right'].includes(tweak.align)))) return false;
   if (tweak.zIndex !== undefined && (!Number.isSafeInteger(tweak.zIndex) || tweak.zIndex < -10 || tweak.zIndex > 50)) return false;

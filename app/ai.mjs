@@ -332,15 +332,15 @@ export async function pickChaptersByToc(tocLines, query) {
   return Array.isArray(parsed?.chapters) ? parsed.chapters.map(Number).filter(Number.isInteger) : [];
 }
 
-/** 内容饱满度档位规则（解决 AI 生成过空、只写空泛短语的问题） */
+/** 区分投影上的文字与讲稿中的讲解细节。 */
 export function densityGuidance(density = 'standard') {
   if (density === 'concise') {
     return '【内容密度：精简板书】每页只保留最核心公式与 2~3 条简短关键词要点，留白充足，适合老师大量口头板书展开。';
   }
   if (density === 'rich') {
-    return '【内容密度：详实讲义】每页信息务必高度饱满：列表/要点/步骤类数组槽位尽量填满 4 条（或槽位上限），每个文本槽位充分利用 75%~95% 的可用字数上限；必须写清严格限定条件、具体数值例题、完整分步推导、正反辨析与高频易错坑，严禁空洞口号或只写半句话。';
+    return '【内容密度：详实讲义】每页聚焦一个教学任务，列表、要点或步骤通常 3~4 条，遵守页型容量。投影保留关键条件、计算和结论，把详细推导、补充例子或易错辨析写进讲稿，给页面元素留出间距。';
   }
-  return '【内容密度：标准饱满】每页内容要扎实充实，拒绝空洞套话：列表/要点/步骤类数组槽位至少填满 3~4 条，每个文本槽位尽量达到可用字数预算的 65%~90%；概念页写清定义+限定条件+关键词，例题页写清完整题干+破题思路+分步解答+易错提醒，确保直接可上公开课。';
+  return '【内容密度：标准饱满】每页讲清一个教学重点，列表、要点或步骤通常 2~3 条，每条写一个关键句。概念页保留定义与必要条件，例题页保留完整题干、关键步骤和结论。展开讲解与易错提醒写进讲稿。';
 }
 
 /**
@@ -389,7 +389,8 @@ async function planLessonKeyPoints({ apiKey, model, baseUrl, title, grade, stage
 export async function generateDeck(input, pack, skeleton, materialSuffix = '') {
   const { apiKey, model, baseUrl } = await settings();
   if (!apiKey && process.env.COURSE_KIT_AI_MOCK !== '1') throw Error('先配置 API Key（右上角 ⚙），再用「一句话生成」');
-  const { title = '未命名课件', grade = '', lessonType = 'new', brief = '', mode = 'lesson', density = 'standard', assets, questions, questionCount, freedom, difficulty } = input || {};
+  const { title = '未命名课件', grade = '', lessonType = 'new', brief = '', density = 'standard', assets, questions, questionCount, freedom, difficulty } = input || {};
+  const mode = input?.mode === 'homework' ? 'homework' : 'lesson';
   const hwCfg = mode === 'homework' ? homeworkGuidance({ questionCount, freedom, difficulty }) : null;
   const reqTemperature = mode === 'homework' ? hwCfg.temperature : (freedom ? resolveFreedom(freedom).temperature : undefined);
   const stage = stageOf(grade);
@@ -397,9 +398,11 @@ export async function generateDeck(input, pack, skeleton, materialSuffix = '') {
   if (!pack?.layouts?.length) throw Error('模板包不可用');
 
   const layouts = pack.layouts.map(({ id, name, slots, capacity }) => ({ id, name: name || id, slots: slots || [], ...(capacity ? { capacity } : {}) }));
+  const usedLayoutIds = new Set(skeleton.map((p) => p.layout));
+  const promptLayouts = layouts.filter((l) => usedLayoutIds.has(l.id));
   const pages = skeleton.map((page, i) => ({ index: i + 1, layout: page.layout, values: page.values || {} }));
   const teachingPlan = mode === 'lesson'
-    ? await planLessonKeyPoints({ apiKey, model, baseUrl, title, grade, stage, lessonType, brief, pages, layouts, materialSuffix })
+    ? await planLessonKeyPoints({ apiKey, model, baseUrl, title, grade, stage, lessonType, brief, pages, layouts: promptLayouts, materialSuffix })
     : null;
   const assetList = Array.isArray(assets) ? assets.filter(a => a && typeof a.path === 'string').slice(0, 24) : [];
   const allowedAssets = new Set(assetList.map(a => a.path));
@@ -417,54 +420,160 @@ export async function generateDeck(input, pack, skeleton, materialSuffix = '') {
     ? `你是中小学老师，正在出一份课后作业。只输出 JSON：{"pages":[{"index":1,"values":{...}}]}，不要 markdown、不要解释。
 规则：页数固定，只填 values；values 的 key 必须是该页 layout 的 slots 字段名，数组字段给数组；每题给清晰解析与答案；公式用 $...$；中文；每题正文≤120字。若提供了 slotBudgets，各字段字数必须严格 ≤ 对应 max。` + hwCfg.prompt + groundingHint
     : `你是中小学资深教研员与课件设计助手。只输出 JSON：{"pages":[{"index":1,"values":{...},"notes":"..."}]}，不要 markdown、不要解释。
-规则：页数固定，只填 values；values 的 key 必须是该页 layout 的 slots 字段名，数组字段给数组（元素是对象）；公式用 $...$；中文；标题≤26字、正文≤90字、条目≤60字（若提供了 slotBudgets，每页各字段字数必须严格 ≤ 对应 max，尤其是短文本框页）；内容要贴合课题、年级与课型。` + densityGuidance(density) + planHint + ` 每页额外给 notes 字段：老师上课口述的讲稿，2~4 句口语化的话（70~130 字），要包含「先问什么、再讲什么、点哪个易错点」，不要复述页面上的文字。` + (assetList.length ? ' 图片类字段只能取给定素材路径。' : '') + groundingHint;
+规则：页数固定，values 的 key 必须是该页 layout 的 slots 字段名。填齐用于教学的主要字段，内容要饱满扎实、讲透依据与条件，不要只写几个干瘪词；数组字段给对象数组，遵守 layout.capacity，条目数量按本次内容密度和实际需要决定（concept / explain / example 等内容页通常给 3~4 条饱满要点，每条 35~80 字）。svg 字段留空 "" 不要写中文描述；所有数学式子、字母变量与指数（如 $y=(x^2+1)^{10}$、$y'=10u^9$）必须用 $...$ 包裹，绝不裸写 x^2；中文；标题≤26字、正文≤90字、条目≤85字。slotBudgets 中的 max 是每个槽位的上限（短文本框也要遵守）。内容要贴合课题、年级与课型。` + densityGuidance(density) + planHint + ` 每页额外给 notes 字段：老师上课口述的讲稿，2~4 句口语化的话（70~130 字），要包含「先问什么、再讲什么、点哪个易错点」，不要复述页面上的文字。` + (assetList.length ? ' 图片类字段只能取给定素材路径。' : '') + groundingHint;
   const genQuestions = Array.isArray(questions) ? questions.filter(q => q && q.stem).slice(0, 10) : [];
   const questionHint = genQuestions.length
     ? '\n参考题目（学习它们的题型、设问方式与难度；生成新题时不要照抄原题）：\n' + genQuestions.map((q, i) => (i + 1) + '. [' + (q.type || '') + '] ' + String(q.stem).slice(0, 200) + (q.answer ? '（答案：' + String(q.answer).slice(0, 60) + '）' : '')).join('\n')
     : '';
-  const user = JSON.stringify({ title, grade, stage, lessonType, brief, mode, density, layouts, pages, ...(teachingPlan ? { teachingPlan } : {}), ...(input?.slotBudgets ? { slotBudgets: input.slotBudgets } : {}), reference: input?.referenceData || null }) + (stageRule(stage) ? '\n' + stageRule(stage) : '') + assetHint + questionHint + materialSuffix;
+  const HEADING_ONLY_SLOTS = new Set(['title', 'kicker', 'tag', 'num', 'duration', 'meta']);
+  const hasText = (value) => typeof value === 'string' && value.trim().length > 0;
+  const getNested = (obj, dotted) => {
+    if (!obj || typeof obj !== 'object') return undefined;
+    if (dotted in obj) return obj[dotted];
+    const parts = dotted.split('.');
+    let cur = obj;
+    for (const part of parts) {
+      if (!cur || typeof cur !== 'object' || !(part in cur)) return undefined;
+      cur = cur[part];
+    }
+    return cur;
+  };
+  const setNested = (obj, dotted, val) => {
+    const parts = dotted.split('.');
+    let cur = obj;
+    for (let i = 0; i < parts.length - 1; i++) {
+      const p = parts[i];
+      if (!cur[p] || typeof cur[p] !== 'object' || Array.isArray(cur[p])) cur[p] = {};
+      cur = cur[p];
+    }
+    cur[parts[parts.length - 1]] = val;
+  };
+  const pageHasSubstantiveValues = (layoutId, values) => {
+    if (!values || typeof values !== 'object' || Array.isArray(values)) return false;
+    const spec = layouts.find((l) => l.id === layoutId);
+    const slots = spec?.slots || [];
+    if (!slots.length) return true;
+    const allowHeadingOnly = ['cover', 'elastic-cover', 'statement', 'closing'].includes(layoutId);
+    if (!allowHeadingOnly && slots.includes('stem') && !hasText(values.stem)) {
+      return false;
+    }
+    if (layoutId === 'compare' || layoutId === 'elastic-compare') {
+      const leftItems = getNested(values, 'left.items');
+      const rightItems = getNested(values, 'right.items');
+      const hasCol = (arr) => Array.isArray(arr) && arr.some((row) =>
+        (typeof row === 'string' || typeof row === 'number') ? hasText(String(row)) : hasText(row?.text)
+      );
+      if (!hasCol(leftItems) && !hasCol(rightItems)) return false;
+    }
+    const bodySlots = allowHeadingOnly
+      ? slots
+      : slots.filter((slot) => {
+          const [base, field] = slot.split('[].');
+          return field ? field !== 'num' : !HEADING_ONLY_SLOTS.has(base.split('.').at(-1));
+        });
+    const checkSlots = bodySlots.length ? bodySlots : slots;
+    return checkSlots.some((slot) => {
+      const [base, field] = slot.split('[].');
+      const val = getNested(values, base);
+      if (!field) return hasText(val);
+      return field !== 'num' && Array.isArray(val) && val.some((row) =>
+        (typeof row === 'string' || typeof row === 'number') ? hasText(String(row)) : hasText(row?.[field])
+      );
+    });
+  };
 
+  const callFillBatch = async (batchPages, batchNo, totalBatches) => {
+    const batchHint = totalBatches > 1
+      ? `\n（第 ${batchNo}/${totalBatches} 批：只输出本批 pages 中列出的 ${batchPages.length} 个页号，严格延续 teachingPlan 进度，避免与其他批次重复。）`
+      : '';
+    const batchUser = JSON.stringify({ title, grade, stage, lessonType, brief, mode, density, layouts: promptLayouts, pages: batchPages, ...(teachingPlan ? { teachingPlan } : {}), ...(input?.slotBudgets ? { slotBudgets: input.slotBudgets } : {}), reference: input?.referenceData || null }) + (stageRule(stage) ? '\n' + stageRule(stage) : '') + batchHint + assetHint + questionHint + materialSuffix;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (process.env.COURSE_KIT_AI_MOCK === '1') {
+        return { pages: batchPages.map((p) => ({ index: p.index, values: mockValues(p.layout, layouts, title, brief, input?.slotBudgets) })) };
+      }
+      const signal = AbortSignal.timeout(90000);
+      try {
+        const res = await fetch(baseUrl + '/chat/completions', {
+          method: 'POST', redirect: 'error', signal,
+          headers: { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model, max_tokens: 8192, ...(reqTemperature != null ? { temperature: reqTemperature } : {}), messages: [{ role: 'system', content: system }, { role: 'user', content: batchUser }], response_format: { type: 'json_object' } }),
+        });
+        if ([401, 403].includes(res.status)) {
+          const err = Error('API key 无效');
+          err.noRetry = true;
+          throw err;
+        }
+        if (!res.ok) throw Error('模型接口请求失败（' + res.status + '）');
+        const out = parseAiJson((await res.json()).choices?.[0]?.message?.content);
+        if (!Array.isArray(out?.pages)) {
+          throw new SyntaxError('invalid pages array');
+        }
+        if (out.pages.length === 0) {
+          if (attempt === 0) continue;
+          return out;
+        }
+        if (mode === 'lesson') {
+          const byIdx = new Map(out.pages.map((p) => [Number(p?.index), p?.values]));
+          const incomplete = batchPages.some((bp) => !pageHasSubstantiveValues(bp.layout, byIdx.get(bp.index)));
+          if (incomplete && attempt === 0) continue;
+        } else if (mode === 'homework') {
+          const byIdx = new Map(out.pages.flatMap((p) => {
+            const values = p?.values;
+            return values && typeof values === 'object' && !Array.isArray(values) ? [[Number(p?.index), values]] : [];
+          }));
+          const hwIndices = batchPages
+            .filter((bp) => bp.layout === 'homework' || bp.layout === 'elastic-homework')
+            .map((bp) => bp.index);
+          const validTasks = hwIndices
+            .flatMap((idx) => Array.isArray(byIdx.get(idx)?.tasks) ? byIdx.get(idx).tasks : [])
+            .filter((t) => (typeof t === 'string' ? hasText(t) : hasText(t?.text)));
+          if (hwIndices.length > 0 && validTasks.length === 0 && attempt === 0) continue;
+        }
+        return out;
+      } catch (e) {
+        if (e?.noRetry) throw e;
+        if (signal.aborted) {
+          if (attempt === 1) throw Error('生成超过 90 秒，请减少页数或稍后再试');
+          continue;
+        }
+        if (e.message === 'fetch failed') {
+          if (attempt === 1) throw Error('网络失败，请检查接口地址和连接');
+          continue;
+        }
+        if (e instanceof SyntaxError) {
+          if (attempt === 1) throw Error('模型返回格式不对');
+          continue;
+        }
+        if (attempt === 1) throw e;
+      }
+    }
+    throw Error('模型返回格式不对');
+  };
+
+  // 超过 12 页时自动按每批 10 页分段填页，共享同一份 teachingPlan，避免 20+ 页触发 max_tokens 截断
+  const BATCH_SIZE = 10;
   let parsed = null;
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    if (process.env.COURSE_KIT_AI_MOCK === '1') {
-      parsed = { pages: pages.map((p) => ({ index: p.index, values: mockValues(p.layout, layouts, title, brief, input?.slotBudgets) })) };
-      break;
+  if (pages.length > 12 && process.env.COURSE_KIT_AI_MOCK !== '1') {
+    const batches = [];
+    for (let off = 0; off < pages.length; off += BATCH_SIZE) batches.push(pages.slice(off, off + BATCH_SIZE));
+    const allPages = [];
+    for (let bi = 0; bi < batches.length; bi++) {
+      const allowedIdx = new Set(batches[bi].map((p) => p.index));
+      const part = await callFillBatch(batches[bi], bi + 1, batches.length);
+      for (const p of part.pages) {
+        if (allowedIdx.has(Number(p?.index))) allPages.push(p);
+      }
     }
-    const signal = AbortSignal.timeout(90000);
-    try {
-      const res = await fetch(baseUrl + '/chat/completions', {
-        method: 'POST', redirect: 'error', signal,
-        headers: { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model, ...(reqTemperature != null ? { temperature: reqTemperature } : {}), messages: [{ role: 'system', content: system }, { role: 'user', content: user }], response_format: { type: 'json_object' } }),
-      });
-      if ([401, 403].includes(res.status)) {
-        const err = Error('API key 无效');
-        err.noRetry = true;
-        throw err;
-      }
-      if (!res.ok) throw Error('模型接口请求失败（' + res.status + '）');
-      parsed = parseAiJson((await res.json()).choices?.[0]?.message?.content);
-      break;
-    } catch (e) {
-      if (e?.noRetry) throw e;
-      if (signal.aborted) {
-        if (attempt === 1) throw Error('生成超过 90 秒，请减少页数或稍后再试');
-        continue;
-      }
-      if (e.message === 'fetch failed') {
-        if (attempt === 1) throw Error('网络失败，请检查接口地址和连接');
-        continue;
-      }
-      if (e instanceof SyntaxError) {
-        if (attempt === 1) throw Error('模型返回格式不对');
-        continue;
-      }
-      if (attempt === 1) throw e;
-    }
+    parsed = { pages: allPages };
+  } else {
+    parsed = await callFillBatch(pages, 1, 1);
   }
   if (!Array.isArray(parsed?.pages)) throw Error('模型返回格式不对');
 
-  const byIndex = new Map(parsed.pages.map((p) => [Number(p?.index), p?.values || {}]));
+  const byIndex = new Map(parsed.pages.flatMap(p => {
+    const values = p?.values;
+    return values && typeof values === 'object' && !Array.isArray(values) ? [[Number(p.index), values]] : [];
+  }));
   // 讲稿与教材页码溯源：跟 values 平级返回，单独收（不属于任何 slot）
   const notesByIndex = new Map(parsed.pages.map((p) => [Number(p?.index), typeof p?.notes === 'string' ? p.notes.trim() : '']));
   const bookPagesByIndex = new Map(parsed.pages.map((p) => [Number(p?.index), typeof p?.textbookPages === 'string' ? p.textbookPages.trim() : '']));
@@ -478,20 +587,32 @@ export async function generateDeck(input, pack, skeleton, materialSuffix = '') {
       const base = slot.split('[].')[0];
       const key = base.split('.').pop();
       const child = slot.split('[].')[1];
-      if (!(key in values)) continue;
-      const value = values[key];
+      const value = getNested(values, base);
+      if (value === undefined) continue;
       if (child) {
         if (!Array.isArray(value)) continue;
         const cap = slotArrayCapacity(spec, base);
-        // 作业多页分摊：保留原始数组供下方跨页重排，常规槽位直接按容量截断
-        const sliceLimit = (mode === 'homework' && key === 'tasks' && (page.layout === 'homework' || page.layout === 'elastic-homework')) ? 30 : cap;
-        out[key] = value.slice(0, sliceLimit).map((item) => {
+        // 作业多页分摊与可自动拆页的内容数组：保留模型返回的完整条目，交由下游 enforceHybridBudgetsAndSplit 均匀拆页而非提前截断丢失
+        const isSplittable = ['items', 'steps', 'points', 'tasks'].includes(key)
+          && /^(?:elastic-)?(?:concept|objectives|derive|example|summary|explain|homework)$/.test(page.layout);
+        const sliceLimit = (mode === 'homework' && key === 'tasks' && (page.layout === 'homework' || page.layout === 'elastic-homework'))
+          ? 30
+          : (isSplittable ? Math.max(cap, 12) : cap);
+        const normalizedRows = value.slice(0, sliceLimit).map((item, idx) => {
           const row = {};
-          if (item && typeof item === 'object') for (const [k, v] of Object.entries(item)) if (typeof v === 'string' || typeof v === 'number') row[k] = String(v).slice(0, 400);
+          if (typeof item === 'string' || typeof item === 'number') {
+            row[child] = String(item).slice(0, 400);
+            if (child === 'text' && spec.slots.includes(base + '[].num')) row.num = String(idx + 1);
+          } else if (item && typeof item === 'object') {
+            for (const [k, v] of Object.entries(item)) if (typeof v === 'string' || typeof v === 'number') row[k] = String(v).slice(0, 400);
+          }
           return row;
-        });
+        }).filter((row) => Object.keys(row).length > 0);
+        setNested(out, base, normalizedRows);
       } else if (typeof value === 'string' || typeof value === 'number') {
-        out[key] = String(value).slice(0, 4000);
+        const str = String(value).slice(0, 4000);
+        if (key === 'svg' && str.trim() && !/<svg[\s>]/i.test(str)) continue;
+        setNested(out, base, str);
       }
     }
     return out;
@@ -513,6 +634,13 @@ export async function generateDeck(input, pack, skeleton, materialSuffix = '') {
       const take = Math.min(caps[idx], clamped.length - cursor);
       hwPages[idx].tasks = clamped.slice(cursor, cursor + take);
       cursor += take;
+    }
+    // 剔除未分到任何有效题目的空作业页（例如仅生成 7 题时不再留下空白第 2 页）
+    for (let i = merged.length - 1; i >= 0; i--) {
+      const p = merged[i];
+      if ((p.layout === 'homework' || p.layout === 'elastic-homework') && (!Array.isArray(p.tasks) || p.tasks.length === 0)) {
+        merged.splice(i, 1);
+      }
     }
     const actualTasks = cursor;
     if (actualTasks === 0) {
@@ -538,6 +666,21 @@ export async function generateDeck(input, pack, skeleton, materialSuffix = '') {
           if (!allowedAssets.has(value)) delete item[key];
         }
       }
+    }
+  }
+  if (mode === 'lesson') {
+    const missing = [];
+    let fillable = 0;
+    for (const [index, page] of merged.entries()) {
+      const slots = layouts.find(layout => layout.id === page.layout)?.slots || [];
+      if (!slots.length) continue;
+      fillable++;
+      if (!pageHasSubstantiveValues(page.layout, page)) missing.push(index + 1);
+    }
+    const filled = fillable - missing.length;
+    if (!filled) throw Error('模型未返回有效页面内容，请重试');
+    if (missing.length) {
+      throw Error('模型仅填入了 ' + filled + '/' + fillable + ' 页有效内容，缺少第 ' + missing.join('、') + ' 页的内容，请重试');
     }
   }
   return {

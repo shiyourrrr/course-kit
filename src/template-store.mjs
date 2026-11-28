@@ -139,26 +139,40 @@ export async function renameTemplate(rootDir, packId, newName) {
  */
 export async function deleteTemplate(rootDir, packId) {
   if (!validPackId(packId)) throw new Error('模板编号无效');
-  if (BUILTIN_PACKS.has(packId)) throw new Error('系统内置模板不能删除');
-  const packDir = path.join(rootDir, 'packs', packId);
-  const stat = await fs.stat(packDir).catch(() => null);
+  const packsDir = path.join(rootDir, 'packs');
+  const packDir = path.join(packsDir, packId);
+  const stat = await fs.lstat(packDir).catch(() => null);
   if (!stat?.isDirectory()) throw new Error('找不到该模板');
+  const canonicalId = path.basename(await fs.realpath(packDir));
+  if (!validPackId(canonicalId)) throw new Error('模板编号无效');
+  if (BUILTIN_PACKS.has(canonicalId)) throw new Error('系统内置模板不能删除');
+  const matchesPack = (value) => value === canonicalId || (process.platform === 'win32' &&
+    typeof value === 'string' && value.toLowerCase() === canonicalId.toLowerCase());
 
-  // 检查 examples 下是否有课件正在使用此模板
+  // 检查 examples 下是否有课件正在使用此模板（整套 pack 或任意单页 pages[].theme）
   const examplesDir = path.join(rootDir, 'examples');
-  const files = (await fs.readdir(examplesDir).catch(() => [])).filter((f) => f.endsWith('.deck.json'));
+  const files = await fs.readdir(examplesDir).catch(err => {
+    if (err.code === 'ENOENT') return [];
+    throw err;
+  });
   const inUse = [];
-  for (const file of files) {
-    const deck = await readJson(path.join(examplesDir, file)).catch(() => null);
-    if (deck?.pack === packId) inUse.push(deck.meta?.title || file.slice(0, -10));
+  for (const file of files.filter(name => name.endsWith('.deck.json'))) {
+    const deck = await readJson(path.join(examplesDir, file)).catch(err => {
+      if (err.code === 'ENOENT' || err instanceof SyntaxError) return null;
+      throw err;
+    });
+    const usedByPack = matchesPack(deck?.pack);
+    const usedByPage = Array.isArray(deck?.pages) && deck.pages.some(page =>
+      typeof page?.theme === 'string' && page.theme.startsWith('pack:') && matchesPack(page.theme.slice(5)));
+    if (usedByPack || usedByPage) inUse.push(deck.meta?.title || file.slice(0, -10));
   }
   if (inUse.length) {
     throw new Error(`该模板正在被课件「${inUse.slice(0, 2).join('、')}」使用，请先删除或另存相关课件`);
   }
 
   await fs.rm(packDir, { recursive: true, force: true });
-  if (packId.startsWith('user-template-')) {
-    const slug = packId.slice('user-template-'.length);
+  if (canonicalId.startsWith('user-template-')) {
+    const slug = canonicalId.slice('user-template-'.length);
     if (/^ref-[\p{L}\p{N}_-]+$/u.test(slug)) {
       await fs.rm(path.join(rootDir, 'references', slug), { recursive: true, force: true }).catch(() => {});
     }

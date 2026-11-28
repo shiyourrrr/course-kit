@@ -96,8 +96,13 @@
   function finish(cancel = false) {
     if (!start) return;
     const value = values();
+    const snapTarget = drag?.snapTarget || null;
+    if (snapTarget) snapTarget.removeAttribute('data-ck-snap-target');
     if (cancel) paint(start);
-    else if (Object.keys(value).some(key => value[key] !== start[key])) {
+    else if (snapTarget && selected?.dataset.freeId && selected.querySelector('img')) {
+      paint(start);
+      send('freeImageSnapSlot', { id: selected.dataset.freeId });
+    } else if (Object.keys(value).some(key => value[key] !== start[key])) {
       if (selected.dataset.freeId) {
         send('freeGeometry',{id:selected.dataset.freeId,x:value.dx,y:value.dy,w:value.widthPx,h:value.heightPx});
       } else {
@@ -121,8 +126,10 @@
     selectedMode = el?.dataset.freeId ? 'both' : el ? resizeMode(el) : 'none';
     if (enabled) {
       const index = Number(document.querySelector('.slide.active')?.dataset.index)-1;
-      send('freeSelection',{id:el?.dataset.freeId || null,index});
-      send('blockSelection',{target:selectedBlockGeometry(),index});
+      const r = el ? el.getBoundingClientRect() : null;
+      const rect = r ? { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height } : null;
+      send('freeSelection',{id:el?.dataset.freeId || null,index,rect});
+      send('blockSelection',{target:selectedBlockGeometry(),index,rect});
     }
     el?.setAttribute('data-ck-selected', '');
     syncHandle();
@@ -137,20 +144,56 @@
     if (host && editable(host)) stop(e);
   });
 
+  function paintText(host, text) {
+    const content = document.createDocumentFragment();
+    const plain = (value) => {
+      const lines = value.split('\n');
+      lines.forEach((line, i) => {
+        if (i) content.append(document.createElement('br'));
+        content.append(line);
+      });
+    };
+    let end = 0;
+    if (window.katex) {
+      for (const match of text.matchAll(/\$\$([\s\S]+?)\$\$|\$([^$\n]+?)\$/g)) {
+        plain(text.slice(end, match.index));
+        const displayMode = match[1] !== undefined;
+        const formula = document.createElement('template');
+        formula.innerHTML = window.katex.renderToString(match[1] ?? match[2], {displayMode, throwOnError:false, strict:'ignore'});
+        content.append(formula.content);
+        end = match.index + match[0].length;
+      }
+    }
+    plain(text.slice(end));
+    host.replaceChildren(content);
+    if (host.hasAttribute('data-ck-f')) host.dataset.ckSource = text;
+  }
+
+  function previewPage(index) {
+    return document.getElementById('p' + (index + 1));
+  }
+  function previewFreeText(data) {
+    return previewPage(data.index)?.querySelector('.free-block[data-free-id="' + CSS.escape(String(data.id || '')) + '"]');
+  }
+
   function beginFieldEdit(host) {
     if (!enabled || !host || host.isContentEditable || !editable(host)) return;
     const path = host.getAttribute('data-ck-f');
     const original = host.innerHTML;
-    if (host.dataset.ckOrigin === undefined) host.dataset.ckOrigin = host.innerText;
+    const origin = host.dataset.ckSource ?? host.innerText;
+    const whiteSpace = host.style.whiteSpace;
+    host.textContent = origin;
+    host.style.whiteSpace = 'pre-wrap';
     let done = false;
     const finish = (commit) => {
       if (done) return;
       done = true;
-      host.removeAttribute('contenteditable');
-      if (!commit) { host.innerHTML = original; drag = null; return; }
       const text = (host.innerText || '').replace(/\u00a0/g, ' ').replace(/\n$/, '');
-      if (text.trim() === '') { host.innerHTML = original; return; } // 删空视为取消，别留空白
-      if (text === host.dataset.ckOrigin) return;
+      host.removeAttribute('contenteditable');
+      host.style.whiteSpace = whiteSpace;
+      host.removeEventListener('keydown', onKeyDown, true);
+      if (!commit || text === origin) { host.innerHTML = original; drag = null; return; }
+      paintText(host, text);
       // 双击时没有先选中块，slide/index 可能是空的：按被编辑元素自己所在的页算
       const hostSlide = host.closest('.slide');
       parent.postMessage({ ck: 'fieldEdit', editorPreview, index: Number(hostSlide?.dataset.index) - 1, path, text }, '*');
@@ -167,15 +210,42 @@
     } catch {}
     // 编辑期间：Enter/Esc 归编辑；其余导航键只阻断传播，保留浏览器默认（删字、移动光标、输入空格）
     const NAV_KEYS = new Set(['Backspace','Delete','ArrowLeft','ArrowRight','ArrowUp','ArrowDown','PageUp','PageDown','Home','End',' ','Spacebar','g','G','f','F','a','A']);
-    host.addEventListener('keydown', (ev) => {
+    const onKeyDown = (ev) => {
       if (ev.key === 'Enter' && !ev.shiftKey) { stop(ev); finish(true); return; }
       if (ev.key === 'Escape') { stop(ev); finish(false); return; }
       if (NAV_KEYS.has(ev.key)) ev.stopImmediatePropagation();
-    }, true);
+    };
+    host.addEventListener('keydown', onKeyDown, true);
     host.addEventListener('blur', () => finish(true), { once: true });
   }
   on('message', e => {
     if (e.source !== parent) return;
+    if (e.data?.ck === 'clearSelection' && e.data.editorPreview === editorPreview) {
+      select(null);
+      return;
+    }
+    if (e.data?.ck === 'addFreeText' && e.data.editorPreview === editorPreview) {
+      const page = previewPage(e.data.index);
+      const block = e.data.block;
+      if (!page || !block || page.querySelector('[data-free-id="' + CSS.escape(block.id) + '"]')) return;
+      const host = document.createElement('div');
+      host.className = 'free-block';
+      host.dataset.freeId = block.id;
+      Object.assign(host.style, {left:block.x+'px', top:block.y+'px', width:block.w+'px', height:block.h+'px',
+        fontSize:block.size+'px', textAlign:block.align, fontWeight:String(block.weight)});
+      paintText(host, block.text);
+      page.append(host);
+      if (editable(host)) select(host);
+      return;
+    }
+    if (e.data?.ck === 'removeFreeText' && e.data.editorPreview === editorPreview) {
+      const host = previewFreeText(e.data);
+      if (host) {
+        if (selected === host) select(null);
+        host.remove();
+      }
+      return;
+    }
     if (e.data?.ck === 'liveStyle') {
       const slide = document.querySelector('.slide.active');
       const st = e.data.style || {};
@@ -195,7 +265,151 @@
       if (img) img.style.cssText = String(e.data.css || '');
       return;
     }
-    if (e.data?.ck === 'blockStyle' && e.data.editorPreview === editorPreview) {
+    if (e.data?.ck === 'freeTextLive' && e.data.editorPreview === editorPreview) {
+      const host = previewFreeText(e.data);
+      if (host && !host.querySelector('img, iframe.ck-widget')) {
+        if (typeof e.data.html === 'string' && e.data.html) host.innerHTML = e.data.html;
+        else paintText(host, String(e.data.text ?? ''));
+        if (e.data.flash) {
+          host.setAttribute('data-ck-undo-flash', '');
+          setTimeout(() => host.removeAttribute('data-ck-undo-flash'), 200);
+        }
+        if (e.data.ackId) parent.postMessage({ ck: 'patchAck', ackId: e.data.ackId }, '*');
+      }
+      return;
+    }
+    if (e.data?.ck === 'patchFreeGeometry') {
+      const host = document.querySelector('.free-block[data-free-id="' + CSS.escape(String(e.data.id || '')) + '"]');
+      if (host) {
+        host.setAttribute('data-ck-undo-flash', '');
+        Object.assign(host.style, {
+          left: Number(e.data.x) + 'px',
+          top: Number(e.data.y) + 'px',
+          width: Number(e.data.w) + 'px',
+          height: Number(e.data.h) + 'px',
+        });
+        syncHandle();
+        setTimeout(() => host.removeAttribute('data-ck-undo-flash'), 200);
+        if (e.data.ackId) parent.postMessage({ ck: 'patchAck', ackId: e.data.ackId }, '*');
+      }
+      return;
+    }
+    if (e.data?.ck === 'fieldTextLive' && e.data.editorPreview === editorPreview) {
+      const page = previewPage(e.data.index);
+      const hosts = page?.querySelectorAll('[data-ck-f="' + CSS.escape(String(e.data.path || '')) + '"]');
+      for (const host of hosts || []) paintText(host, String(e.data.text ?? ''));
+      return;
+    }
+    const BLOCK_FONT_STACKS = {
+      song: 'SimSun, "Songti SC", "Noto Serif CJK SC", serif',
+      yahei: '"Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif',
+      kai: 'KaiTi, "Kaiti SC", STKaiti, DFKai-SB, serif',
+      hei: 'SimHei, "Heiti SC", "PingFang SC", sans-serif',
+      fangsong: 'FangSong, STFangsong, "Songti SC", serif',
+      mono: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+    };
+    if (!document.getElementById('ck-block-typo-css')) {
+      const stEl = document.createElement('style');
+      stEl.id = 'ck-block-typo-css';
+      stEl.textContent =
+        '[data-ck-fs],[data-ck-fs] :is(p,h1,h2,h3,h4,li,span,strong,em,small,td,th,div,.katex){font-size:var(--ck-fs) !important}' +
+        '[data-ck-color],[data-ck-color] :is(p,h1,h2,h3,h4,li,span,strong,em,small,td,th,div,.katex){color:var(--ck-color) !important}' +
+        '[data-ck-font],[data-ck-font] :is(p,h1,h2,h3,h4,li,span,strong,em,small,td,th,div){font-family:var(--ck-font) !important}';
+      document.head.append(stEl);
+    }
+    const applyTypoToNode = (node, st) => {
+      if (st.fontSize !== undefined) {
+        if (st.fontSize) {
+          node.setAttribute('data-ck-fs', '');
+          node.style.setProperty('--ck-fs', st.fontSize + 'px');
+          node.style.setProperty('font-size', st.fontSize + 'px', 'important');
+        } else {
+          node.removeAttribute('data-ck-fs');
+          node.style.removeProperty('--ck-fs');
+          node.style.removeProperty('font-size');
+        }
+      }
+      if (st.fontFamily !== undefined) {
+        const stack = BLOCK_FONT_STACKS[st.fontFamily];
+        if (stack) {
+          node.setAttribute('data-ck-font', '');
+          node.style.setProperty('--ck-font', stack);
+          node.style.setProperty('font-family', stack, 'important');
+        } else {
+          node.removeAttribute('data-ck-font');
+          node.style.removeProperty('--ck-font');
+          node.style.removeProperty('font-family');
+        }
+      }
+      if (st.color !== undefined) {
+        if (st.color) {
+          node.setAttribute('data-ck-color', '');
+          node.style.setProperty('--ck-color', st.color);
+          node.style.setProperty('color', st.color, 'important');
+        } else {
+          node.removeAttribute('data-ck-color');
+          node.style.removeProperty('--ck-color');
+          node.style.removeProperty('color');
+        }
+      }
+    };
+    if (e.data?.ck === 'patchBlockTweak') {
+      const activeSlide = document.querySelector('.slide.active');
+      const node = resolveDomPath(activeSlide, e.data.path);
+      const t = e.data.tweak || {};
+      if (node) {
+        node.setAttribute('data-ck-undo-flash', '');
+        const dx = Number(t.dx) || 0, dy = Number(t.dy) || 0;
+        node.toggleAttribute('data-ck-move', !!(dx || dy));
+        node.style.setProperty('--ck-dx', dx + 'px');
+        node.style.setProperty('--ck-dy', dy + 'px');
+        if (t.widthStep) node.dataset.ckWidth = String(t.widthStep);
+        else delete node.dataset.ckWidth;
+        for (const [axis, size] of [['w', t.widthPx], ['h', t.heightPx]]) {
+          node.toggleAttribute('data-ck-' + axis, !!size);
+          if (size) node.style.setProperty('--ck-' + axis, size + 'px');
+          else node.style.removeProperty('--ck-' + axis);
+        }
+        if (t.hidden) node.setAttribute('data-ck-hidden', ''); else node.removeAttribute('data-ck-hidden');
+        applyTypoToNode(node, { fontSize: t.fontSize || 0, color: t.color || '', fontFamily: t.fontFamily || '' });
+        if (t.align) node.style.setProperty('text-align', t.align, 'important'); else node.style.removeProperty('text-align');
+        if (t.zIndex) { if (!node.style.position) node.style.position = 'relative'; node.style.setProperty('z-index', String(t.zIndex), 'important'); }
+        else node.style.removeProperty('z-index');
+        syncHandle();
+        setTimeout(() => node.removeAttribute('data-ck-undo-flash'), 200);
+        if (e.data.ackId) parent.postMessage({ ck: 'patchAck', ackId: e.data.ackId }, '*');
+      }
+      return;
+    }
+    if (e.data?.ck === 'captureFreeHtml') {
+      const host = previewFreeText(e.data);
+      if (host && !host.querySelector('img, iframe.ck-widget')) {
+        parent.postMessage({ ck: 'freeHtmlCaptured', editorPreview, id: e.data.id, text: e.data.text, html: host.innerHTML }, '*');
+      }
+      return;
+    }
+    if (e.data?.ck === 'freeStyle' && e.data.editorPreview === editorPreview) {
+    const activeSlide = document.querySelector('.slide.active');
+    const el = activeSlide?.querySelector(`.free-block[data-free-id="${CSS.escape(String(e.data.id || ''))}"]`);
+    const st = e.data.style || {};
+    if (el) {
+      if (st.size !== undefined && Number(st.size) > 0) el.style.fontSize = st.size + 'px';
+      if (st.color !== undefined) {
+        if (st.color) el.style.color = st.color;
+        else el.style.removeProperty('color');
+      }
+      if (st.font !== undefined) {
+        const stack = BLOCK_FONT_STACKS[st.font];
+        if (stack) el.style.fontFamily = stack;
+        else el.style.removeProperty('font-family');
+      }
+      if (st.align !== undefined) el.style.textAlign = st.align || 'left';
+      if (st.weight !== undefined) el.style.fontWeight = String(st.weight || 400);
+      syncHandle();
+    }
+    return;
+  }
+  if (e.data?.ck === 'blockStyle' && e.data.editorPreview === editorPreview) {
       const activeSlide = document.querySelector('.slide.active');
       const node = resolveDomPath(activeSlide, e.data.path);
       const st = e.data.style || {};
@@ -208,14 +422,7 @@
             node.removeAttribute('data-ck-hidden');
           }
         }
-        if (st.fontSize !== undefined) {
-          if (st.fontSize) node.style.setProperty('font-size', st.fontSize + 'px', 'important');
-          else node.style.removeProperty('font-size');
-        }
-        if (st.color !== undefined) {
-          if (st.color) node.style.setProperty('color', st.color, 'important');
-          else node.style.removeProperty('color');
-        }
+        applyTypoToNode(node, st);
         if (st.align !== undefined) {
           if (st.align) node.style.setProperty('text-align', st.align, 'important');
           else node.style.removeProperty('text-align');
@@ -309,49 +516,109 @@
     }
   }
   let lastFieldTouch = { host: null, at: 0 };
+  function triggerClickEdit(freeBlockHost, fieldHost) {
+    if (freeBlockHost && !freeBlockHost.querySelector('iframe.ck-widget')) {
+      const index = Number(freeBlockHost.closest('.slide')?.dataset.index) - 1;
+      if (freeBlockHost.querySelector('img')) {
+        send('freeImageEdit', { id: freeBlockHost.dataset.freeId, index });
+      } else {
+        const r = freeBlockHost.getBoundingClientRect();
+        send('freeTextEdit', {
+          id: freeBlockHost.dataset.freeId,
+          index,
+          rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height },
+        });
+      }
+      return true;
+    }
+    if (fieldHost && editable(fieldHost)) {
+      if (!navigator.webdriver) {
+        const r = fieldHost.getBoundingClientRect();
+        const hostSlide = fieldHost.closest('.slide');
+        parent.postMessage({
+          ck: 'fieldPopoverEdit',
+          editorPreview,
+          index: Number(hostSlide?.dataset.index) - 1,
+          path: fieldHost.getAttribute('data-ck-f'),
+          text: fieldHost.dataset.ckSource ?? fieldHost.innerText,
+          rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height },
+        }, '*');
+      } else {
+        beginFieldEdit(fieldHost);
+      }
+      return true;
+    }
+    return false;
+  }
   on('pointerdown', e => {
+    parent.postMessage({ ck: 'iframePointerDown', editorPreview }, '*');
     if (!enabled || e.button !== 0 || !e.isPrimary || drag) return;
     const resizing = e.target === handle;
-    // 同一段文字 450ms 内点第二下 → 就地改字（不依赖 dblclick，避免 pointerdown 取消兼容事件）
-    const freeImageHost = resizing ? null : e.target?.closest?.('.free-block[data-free-id]');
-    if (freeImageHost && freeImageHost.querySelector('img') && !e.target?.closest?.('[data-ck-f]')) {
+    const prevSelected = selected;
+    const activePage = editable(e.target);
+    if (e.altKey && !resizing && activePage) {
+      stop(e);
+      lastFieldTouch = { host: null, at: 0 };
+      const blocks = new Set();
+      for (const hit of document.elementsFromPoint(e.clientX, e.clientY)) {
+        if (!activePage.contains(hit)) continue;
+        const free = hit.closest('.free-block[data-free-id]');
+        if (free) { blocks.add(free); continue; }
+        for (let node = hit; node !== activePage; node = node.parentElement) {
+          if (blockKind(node)) blocks.add(node);
+        }
+      }
+      const layers = [...blocks];
+      select(layers.length ? layers[(layers.indexOf(selected) + 1) % layers.length] : null);
+      return;
+    }
+    // 同一段文字 450ms 内快速点第二下 → 立刻进入编辑
+    const freeBlockHost = resizing ? null : e.target?.closest?.('.free-block[data-free-id]');
+    if (freeBlockHost && !e.target?.closest?.('[data-ck-f]')) {
       const now = performance.now();
-      if (lastFieldTouch.host === freeImageHost && now - lastFieldTouch.at < 450) {
+      if (lastFieldTouch.host === freeBlockHost && now - lastFieldTouch.at < 450) {
         e.preventDefault();
-        send('freeImageEdit', { id: freeImageHost.dataset.freeId });
+        triggerClickEdit(freeBlockHost, null);
         lastFieldTouch = { host: null, at: 0 };
         return;
       }
-      lastFieldTouch = { host: freeImageHost, at: now };
+      lastFieldTouch = { host: freeBlockHost, at: now };
     }
     const fieldHost = resizing ? null : e.target?.closest?.('[data-ck-f]');
     if (fieldHost && editable(fieldHost)) {
       const now = performance.now();
       if (lastFieldTouch.host === fieldHost && now - lastFieldTouch.at < 450) {
         e.preventDefault();
-        beginFieldEdit(fieldHost);
+        triggerClickEdit(null, fieldHost);
         lastFieldTouch = { host: null, at: 0 };
         return;
       }
       lastFieldTouch = { host: fieldHost, at: now };
     }
-    if (!resizing && !editable(e.target)) { select(null); return; }
+    if (!resizing && !activePage) { select(null); return; }
     stop(e);
     if (!resizing) {
-      const chain = [];
-      for (let el = e.target; el && !el.classList.contains('slide'); el = el.parentElement) {
-        if (el.dataset.freeId || blockKind(el)) chain.push(el);
+      let block = freeBlockHost || e.target;
+      while (block && !block.dataset?.freeId && !blockKind(block)) {
+        block = block === activePage ? null : block.parentElement;
       }
-      const next = e.altKey ? Math.min(chain.length - 1, Math.max(1,chain.indexOf(selected) + 1)) : 0;
-      select(chain[next] || null);
+      select(block);
     }
     if (!selected) return;
     window.focus();
     finish();
     start = values();
     const capture = resizing ? handle : selected;
+    // Keynote/Figma 体验：第 1 下已选中该元素后，再轻轻点第 2 下（不限间隔，未拖动）直接进入编辑
+    const alreadySelected = !resizing && !navigator.webdriver && prevSelected && (
+      prevSelected === selected ||
+      (fieldHost && (prevSelected === fieldHost || prevSelected.contains(fieldHost)))
+    );
+    const pendingClickEdit = alreadySelected && (freeBlockHost || fieldHost)
+      ? { freeBlockHost: freeBlockHost && !fieldHost ? freeBlockHost : null, fieldHost }
+      : null;
     drag = {...geometry(), id:e.pointerId, x:e.clientX, y:e.clientY,
-      lastX:e.clientX, lastY:e.clientY, capture,
+      lastX:e.clientX, lastY:e.clientY, capture, pendingClickEdit,
       mode:resizing ? 'both' : 'move', lastValid:start};
     capture.setPointerCapture(e.pointerId);
   });
@@ -428,6 +695,22 @@
       const sx = snap([r.left+x,(r.left+r.right)/2+x,r.right+x],drag.xs,guideX,'x');
       const sy = snap([r.top+y,(r.top+r.bottom)/2+y,r.bottom+y],drag.ys,guideY,'y');
       paint({...start, dx:start.dx + Math.round((x+sx)/scale), dy:start.dy + Math.round((y+sy)/scale)});
+      // 自由图片拖至模板图槽上方时高亮提示自动吸附
+      if (selected.dataset.freeId && selected.querySelector('img') && slide) {
+        let hit = null;
+        for (const slot of slide.querySelectorAll('figure, .figure, [data-ck-f="image"], [data-ck-f="figure"]')) {
+          if (slot.closest('.free-block')) continue;
+          const sr = slot.getBoundingClientRect();
+          if (sr.width < 20 || sr.height < 20) continue;
+          if (e.clientX >= sr.left && e.clientX <= sr.right && e.clientY >= sr.top && e.clientY <= sr.bottom) {
+            hit = slot;
+            break;
+          }
+        }
+        if (drag.snapTarget && drag.snapTarget !== hit) drag.snapTarget.removeAttribute('data-ck-snap-target');
+        drag.snapTarget = hit;
+        if (hit) hit.setAttribute('data-ck-snap-target', '');
+      }
     } else {
       const sx = snap([r.right+x],drag.resizeXs,guideX,'x');
       const sy = snap([r.bottom+y],drag.resizeYs,guideY,'y');
@@ -472,8 +755,14 @@
   }
   on('pointermove', move);
   on('pointerup', e => { if (drag?.id === e.pointerId) {
+    const moved = Math.hypot(e.clientX - drag.x, e.clientY - drag.y);
+    const pendingEdit = moved < 4 ? drag.pendingClickEdit : null;
     if (e.clientX !== drag.lastX || e.clientY !== drag.lastY) move(e);
     finish();
+    if (pendingEdit) {
+      lastFieldTouch = { host: null, at: 0 };
+      triggerClickEdit(pendingEdit.freeBlockHost, pendingEdit.fieldHost);
+    }
   } });
   on('pointercancel', e => { if (drag?.id === e.pointerId) finish(true); });
   on('lostpointercapture', e => { if (drag?.id === e.pointerId) finish(true); });
@@ -491,9 +780,18 @@
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && ['s','z'].includes(e.key.toLowerCase())) {
       stop(e); finish(!!drag); send(e.key.toLowerCase() === 'z' ? 'blockUndo' : 'blockSave'); return;
     }
+    // 编辑态未选中元素时，方向键/翻页键直接切页，避免被不可见的 build 步进吞掉
+    if (!selected && !document.documentElement.hasAttribute('data-preview-full')) {
+      if (['ArrowRight','PageDown'].includes(e.key)) { stop(e); send('blockPageNav', { delta: 1 }); return; }
+      if (['ArrowLeft','PageUp'].includes(e.key)) { stop(e); send('blockPageNav', { delta: -1 }); return; }
+    }
     if (!selected || !editable(selected)) return;
     if (selected.dataset.freeId && ['Delete','Backspace'].includes(e.key)) {
       stop(e); finish(true); send('freeDelete',{id:selected.dataset.freeId}); return;
+    }
+    if (!selected.dataset.freeId && !navigator.webdriver && ['Delete','Backspace'].includes(e.key)) {
+      const target = selectedBlockGeometry();
+      if (target) { stop(e); finish(true); send('blockDelete', { target }); return; }
     }
     if (e.key === 'Escape') {
       stop(e);

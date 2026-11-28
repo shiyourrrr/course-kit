@@ -19,7 +19,9 @@
     "jsdom": "^31.0.1",
     "katex": "^0.19.1",
     "mammoth": "^1.13.0",
+    "mathlive": "^0.111.4",
     "parse5": "^8.1.1",
-    "playwright-core": "^1.65.1"
+    "playwright-core": "^1.65.1",
+    "vanilla-colorful": "^0.7.2"
   }
 }

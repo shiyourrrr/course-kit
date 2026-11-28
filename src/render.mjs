@@ -12,7 +12,7 @@ import { buildRows, buildGroups } from '../app/edit.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { renderTemplate, renderMathHtml, slotsOf } from './template.mjs';
+import { renderTemplate, renderMathHtml, renderValue, slotsOf } from './template.mjs';
 import { katexCss } from './assets.mjs';
 import { stripDangerous, stripExternalCss } from './sanitize.mjs';
 import { applyBuildBlocks, applyBlockTweaks } from './blocks.mjs';
@@ -211,14 +211,23 @@ function getWidgetThemeTokens() {
   }
   return widgetThemeTokens;
 }
+const FREE_FONT_STACKS = {
+  song: "SimSun, 'Songti SC', 'Noto Serif CJK SC', serif",
+  yahei: "'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', sans-serif",
+  kai: "KaiTi, 'Kaiti SC', STKaiti, DFKai-SB, serif",
+  hei: "SimHei, 'Heiti SC', 'PingFang SC', sans-serif",
+  fangsong: "FangSong, STFangsong, 'Songti SC', serif",
+  mono: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+};
 function renderFreeBlock(b, dirs) {
   if (b?.hidden || !b?.id || !['text','image','widget'].includes(b.type) || ![b.x,b.y,b.w,b.h].every(Number.isFinite) || b.w<=0 || b.h<=0) return '';
   const esc = value => String(value ?? '').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'})[c]);
   const align = ['center','right'].includes(b.align) ? b.align : 'left';
   const colorExtra = typeof b.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(b.color) ? `;color:${b.color}` : '';
+  const fontExtra = typeof b.font === 'string' && FREE_FONT_STACKS[b.font] ? `;font-family:${FREE_FONT_STACKS[b.font]}` : '';
   const zExtra = Number.isSafeInteger(b.z) && b.z !== 0 ? `;z-index:${b.z}` : '';
-  const style = `left:${b.x}px;top:${b.y}px;width:${b.w}px;height:${b.h}px;font-size:${Number.isFinite(b.size)?b.size:32}px;text-align:${align};font-weight:${b.weight===700?700:400}${colorExtra}${zExtra}`;
-  let content = esc(b.text);
+  const style = `left:${b.x}px;top:${b.y}px;width:${b.w}px;height:${b.h}px;font-size:${Number.isFinite(b.size)?b.size:32}px;text-align:${align};font-weight:${b.weight===700?700:400}${colorExtra}${fontExtra}${zExtra}`;
+  let content = b.type === 'text' ? renderValue(String(b.text ?? '')) : '';
   if (b.type === 'widget') {
     const cScale = Number.isFinite(b.contentScale) ? Math.min(100, Math.max(40, b.contentScale)) : 100;
     const iframeStyle = cScale < 100
@@ -288,7 +297,7 @@ function renderFreeBlock(b, dirs) {
     if (!content.includes('src="data:')) throw Error('自由图片无法内联：'+src);
   }
   hasFreeBlocks = true;
-  return '<div class="free-block" data-free-id="'+esc(b.id)+'" style="'+style+'">'+content+'</div>';
+  return '<div class="free-block" data-free-id="'+esc(b.id)+'" style="'+esc(style)+'">'+content+'</div>';
 }
 const customPageNos = [];
 const VALID_TRANSITIONS = ['fade', 'slide', 'push-up', 'zoom', 'blur', 'cover', 'flip', 'none'];
@@ -511,6 +520,16 @@ deck.pages.forEach((page, i) => {
 
   const pageThemeAttr = (() => {
     if (page.theme == null || page.theme === '') return '';
+    if (typeof page.theme === 'string' && page.theme.startsWith('pack:')) {
+      const pid = page.theme.slice(5);
+      if (!/^[\p{L}\p{N}_-]{1,100}$/u.test(pid)) throw new Error('未知的课件主题或字体');
+      const pFile = path.join(ROOT, 'packs', pid, 'pack.json');
+      if (!fs.existsSync(pFile)) {
+        warnings.push(`第 ${pageNo} 页引用的模板主题「${pid}」已不存在，已回退默认主题`);
+        return '';
+      }
+      return ` data-page-theme="${page.theme}"`;
+    }
     const pt = themes.find(item => item.id === page.theme);
     if (!pt) throw new Error('未知的课件主题或字体');
     return ` data-page-theme="${pt.id}"`;
@@ -615,7 +634,19 @@ const css = [
       }
       return out;
     };
-    const raw = scopeBlock(read(path.join(ROOT, 'themes', tid + '.css')));
+    let themeCssSource = '';
+    if (typeof tid === 'string' && tid.startsWith('pack:')) {
+      const pid = tid.slice(5);
+      const pDir = path.join(ROOT, 'packs', pid);
+      const pMetaPath = path.join(pDir, 'pack.json');
+      if (!fs.existsSync(pMetaPath)) return '';
+      const pMeta = JSON.parse(read(pMetaPath).replace(/^\uFEFF/, ''));
+      const pThemeFile = path.join(pDir, pMeta.theme || 'theme.css');
+      if (fs.existsSync(pThemeFile)) themeCssSource = stripExternalCss(read(pThemeFile)).css;
+    } else {
+      themeCssSource = read(path.join(ROOT, 'themes', tid + '.css'));
+    }
+    const raw = scopeBlock(themeCssSource);
     return `${raw}\n${scope} { background-color: var(--bg); color: var(--ink); }`;
   }),
   ...(typeof deck.css === 'string' && deck.css ? [stripExternalCss(deck.css).css] : []),
@@ -626,6 +657,9 @@ const css = [
   ...(dedup.cssRule ? [dedup.cssRule] : []),
   ...(hasFreeBlocks ? [read(path.join(HERE,'free-blocks.css'))] : []),
   ...(hasTweaks ? [read(path.join(HERE, 'block-tweaks.css'))] : []),
+  ...(deck.pages.some(p => (p.blockTweaks || []).some(t => t && (t.fontSize !== undefined || t.color || t.fontFamily)))
+    ? ['[data-ck-fs],[data-ck-fs] :is(p,h1,h2,h3,h4,li,span,strong,em,small,td,th,div,.katex){font-size:var(--ck-fs) !important}[data-ck-color],[data-ck-color] :is(p,h1,h2,h3,h4,li,span,strong,em,small,td,th,div,.katex){color:var(--ck-color) !important}[data-ck-font],[data-ck-font] :is(p,h1,h2,h3,h4,li,span,strong,em,small,td,th,div){font-family:var(--ck-font) !important}']
+    : []),
   ...(groupedRuntime ? ['@media screen and (prefers-reduced-motion: reduce) { html.anim-ready body:not(.no-anim):not(.overview) [data-build-groups] [data-build]:not(.in) { opacity: 0 !important; } }'] : []),
   ...(motionEnabled ? [read(path.join(HERE, 'motion.css'))] : []),
   ...(motionEnabled && !['fade', 'slide', 'none'].includes(transition) ? [EXTRA_TRANSITION_CSS] : []),

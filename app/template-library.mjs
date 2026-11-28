@@ -212,7 +212,7 @@ export function initTemplateLibrary({ request, notice, onCreateWithPack, onGener
   openBtn.addEventListener('click', async () => {
     try {
       await refresh();
-      dialog.showModal();
+      if (!dialog.open) dialog.showModal();
     } catch (err) {
       notice(err.message);
     }

@@ -16,19 +16,28 @@ function resolvePath(root, path) {
   return node;
 }
 
+const BLOCK_FONT_STACKS = {
+  song: 'SimSun, "Songti SC", "Noto Serif CJK SC", serif',
+  yahei: '"Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif',
+  kai: 'KaiTi, "Kaiti SC", STKaiti, DFKai-SB, serif',
+  hei: 'SimHei, "Heiti SC", "PingFang SC", sans-serif',
+  fangsong: 'FangSong, STFangsong, "Songti SC", serif',
+  mono: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+};
+
 export function applyBlockTweaks(html, tweaks, onSkip) {
   if (!Array.isArray(tweaks) || !tweaks.length) return html;
   const tree = parseFragment(html);
   let changed = false;
   for (const tweak of tweaks) {
     if (!validTweak(tweak)) continue;
-    const {path, kind, dx = 0, dy = 0, widthStep = 0, widthPx, heightPx, hidden, fontSize, color, align, zIndex} = tweak;
+    const {path, kind, dx = 0, dy = 0, widthStep = 0, widthPx, heightPx, hidden, fontSize, fontFamily, color, align, zIndex} = tweak;
     const node = resolvePath(tree, path);
     if (!node || blockKind(node) !== kind || (tweak.targetKey && blockFingerprint(node) !== tweak.targetKey)) {
       onSkip?.(tweak);
       continue;
     }
-    if (!dx && !dy && !widthStep && !widthPx && !heightPx && !hidden && fontSize === undefined && !color && !align && !zIndex) continue;
+    if (!dx && !dy && !widthStep && !widthPx && !heightPx && !hidden && fontSize === undefined && !fontFamily && !color && !align && !zIndex) continue;
     if (hidden) node.attrs.push({name:'data-ck-hidden', value:''});
     let variables = '';
     if (dx || dy) {
@@ -44,8 +53,18 @@ export function applyBlockTweaks(html, tweaks, onSkip) {
       node.attrs.push({name:'data-ck-h', value:''});
       variables += `;--ck-h:${heightPx}px`;
     }
-    if (fontSize !== undefined) variables += `;font-size:${fontSize}px !important`;
-    if (color) variables += `;color:${color} !important`;
+    if (fontSize !== undefined) {
+      node.attrs.push({name:'data-ck-fs', value:''});
+      variables += `;--ck-fs:${fontSize}px;font-size:${fontSize}px !important`;
+    }
+    if (fontFamily && BLOCK_FONT_STACKS[fontFamily]) {
+      node.attrs.push({name:'data-ck-font', value:''});
+      variables += `;--ck-font:${BLOCK_FONT_STACKS[fontFamily]};font-family:${BLOCK_FONT_STACKS[fontFamily]} !important`;
+    }
+    if (color) {
+      node.attrs.push({name:'data-ck-color', value:''});
+      variables += `;--ck-color:${color};color:${color} !important`;
+    }
     if (align) variables += `;text-align:${align} !important`;
     if (zIndex) {
       const existingStyle = node.attrs.find(attr => attr.name === 'style')?.value || '';

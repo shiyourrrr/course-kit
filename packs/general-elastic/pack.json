@@ -117,7 +117,7 @@
       "role": "content",
       "when": "分层课后作业任务",
       "slots": ["kicker", "title", "tasks[].text", "tips"],
-      "capacity": { "tasks": 5 }
+      "capacity": { "tasks": 8 }
     }
   ]
 }

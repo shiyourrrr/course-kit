@@ -287,15 +287,13 @@ export function createTour({ steps = DEFAULT_TOUR_STEPS, storageKey = STORAGE_KE
   };
 
   const maybeAutoStart = () => {
+    // 默认关闭首次强制新手引导，仅保留右上角 ? 图标按需查看（支持 ?tour=1 演示）
     const force = new URLSearchParams(location.search).get('tour') === '1';
     if (force) {
       setTimeout(() => start(0), 250);
       return true;
     }
-    // 自动化浏览器测试（navigator.webdriver）不自动弹窗，避免干扰测试脚本
-    if (navigator.webdriver || isDone()) return false;
-    setTimeout(() => start(0), 450);
-    return true;
+    return false;
   };
 
   return { start, next, prev, close, maybeAutoStart, isActive: () => active };

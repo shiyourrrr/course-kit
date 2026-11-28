@@ -196,23 +196,176 @@ export function buildPromptSlotBudgets(skeleton, enrichedPack) {
   return budgets;
 }
 
+export function parseRequestedPageCount(pageCount, brief = '') {
+  const explicit = Number(pageCount);
+  if (Number.isFinite(explicit) && explicit >= 4) {
+    return Math.min(30, Math.max(4, Math.round(explicit)));
+  }
+  // 排除「第 22 页」「教材第 22 页」「课本 22 页」等页码引用；单独的「张」不视作页数（避免「需要 6 张插图」误判）
+  const text = String(brief || '').replace(/(?:教材|课本|参考书|讲义|书上|原文)?\s*第\s*\d{1,3}\s*(?:[-–—~到至]\s*\d{1,3}\s*)?[页张]/g, ' ');
+  const m = /(?:生成|做|写|出|共|一共|总共|要|需要|大约|约|至少|不少于|目标|整套|整份|全套)\s*(\d{1,2})\s*页(?:\s*(?:ppt|课件|幻灯片)(?!\s*(?:插图|图片|图|配图|素材|示意|照片|截图)))?/i.exec(text)
+    || /(?:生成|做|写|出|共|一共|总共|要|需要|大约|约|至少|不少于|目标|整套|整份|全套)?\s*(\d{1,2})\s*(?:页|张)\s*(?:ppt|课件|幻灯片)(?!\s*(?:插图|图片|图|配图|素材|示意|照片|截图))/i.exec(text)
+    || /\b(\d{1,2})\s*(?:pages?|slides?)\b/i.exec(text);
+  if (!m) return null;
+  const n = Number(m[1]);
+  if (!Number.isFinite(n) || n < 4) return null;
+  return Math.min(30, Math.max(4, Math.round(n)));
+}
+
+export function resizeSkeleton(skeleton, targetPages, pack) {
+  if (!Array.isArray(skeleton) || !skeleton.length) return skeleton;
+  const target = Math.min(30, Math.max(4, Math.round(Number(targetPages) || 0)));
+  if (!target || target === skeleton.length) return skeleton;
+
+  const isHead = (l) => /^(?:elastic-)?(?:cover|objectives|context)$/.test(String(l || ''));
+  const isTail = (l) => /^(?:elastic-)?(?:summary|homework|closing)$/.test(String(l || ''));
+
+  const head = [];
+  let start = 0;
+  while (start < skeleton.length && head.length < 2 && isHead(skeleton[start].layout)) {
+    head.push(structuredClone(skeleton[start]));
+    start++;
+  }
+  const tail = [];
+  let end = skeleton.length;
+  while (end > start && tail.length < 2 && isTail(skeleton[end - 1].layout)) {
+    tail.unshift(structuredClone(skeleton[end - 1]));
+    end--;
+  }
+  const mid = skeleton.slice(start, end);
+
+  if (target < skeleton.length) {
+    const keepHead = head.slice(0, Math.min(head.length, target >= 5 ? head.length : 1));
+    const keepTail = tail.slice(Math.max(0, tail.length - (target - keepHead.length >= 2 ? Math.min(tail.length, 1) : 0)));
+    const needMid = Math.max(0, target - keepHead.length - keepTail.length);
+    const pool = mid.length ? mid : skeleton;
+    const sampled = [];
+    for (let i = 0; i < needMid; i++) {
+      const idx = needMid === 1 ? 0 : Math.round(i * (pool.length - 1) / (needMid - 1));
+      sampled.push(structuredClone(pool[idx]));
+    }
+    return [...keepHead, ...sampled, ...keepTail].slice(0, target);
+  }
+
+  const needMid = Math.max(0, target - head.length - tail.length);
+  let pool = mid.length ? mid : skeleton.filter((p) => !isHead(p.layout) && !isTail(p.layout));
+  if (!pool.length) {
+    const fallbackIds = ['concept', 'formula', 'derive', 'example', 'practice', 'compare', 'elastic-concept', 'elastic-example', 'elastic-practice']
+      .filter((id) => pack?.layouts?.some((l) => l.id === id));
+    pool = fallbackIds.length ? fallbackIds.map((layout) => ({ layout })) : [skeleton[0]];
+  }
+  const expanded = [];
+  for (let i = 0; i < needMid; i++) {
+    expanded.push(structuredClone(pool[i % pool.length]));
+  }
+  return [...head, ...expanded, ...tail];
+}
+
+export const ANTI_OVERLAP_CSS = `/* 防溢出、防重叠与无图自适应满屏兜底（兼容内置与弹性版式） */
+.slide > .body { justify-content: safe center; overflow: hidden; }
+.slide:is([data-layout="concept"], [data-layout="elastic-concept"]) .grid-auto:has(> .card:nth-child(4)) {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px 20px;
+}
+.slide:is([data-layout="concept"], [data-layout="elastic-concept"]) .grid-auto:has(> .card:nth-child(4)) .card {
+  padding: 14px 16px;
+}
+.slide:is([data-layout="concept"], [data-layout="elastic-concept"]) .grid-auto:has(> .card:nth-child(4)) .card-num {
+  margin-bottom: 6px;
+}
+.slide:is([data-layout="concept"], [data-layout="elastic-concept"]) .grid-auto:has(> .card:nth-child(4)) .card-term {
+  font-size: calc(23px * var(--page-scale, 1));
+  margin-bottom: 4px;
+}
+.slide:is([data-layout="concept"], [data-layout="elastic-concept"]) .grid-auto:has(> .card:nth-child(4)) .card-text {
+  font-size: calc(21px * var(--page-scale, 1));
+  line-height: 1.5;
+}
+/* 图示讲解页（explain）在无图时自动收起左侧空白图框，将右侧要点扩展为满屏双列卡片，彻底消除半页留白 */
+.slide[data-layout="explain"] .cols:has(.explain-figure:empty) {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 18px;
+}
+.slide[data-layout="explain"] .cols:has(.explain-figure:empty) > .c7 {
+  order: 2;
+}
+.slide[data-layout="explain"] .cols:has(.explain-figure:empty) > .c7:not(:has(.caption)) {
+  display: none;
+}
+.slide[data-layout="explain"] .cols:has(.explain-figure:empty) .explain-figure {
+  display: none;
+}
+.slide[data-layout="explain"] .cols:has(.explain-figure:empty) .caption {
+  margin: 0;
+  padding: 10px 16px;
+  text-align: left;
+  background: var(--bg-soft, #efeee7);
+  border-left: 3px solid var(--accent, #17574e);
+  color: var(--ink-2, #39413c);
+}
+.slide[data-layout="explain"] .cols:has(.explain-figure:empty) .notes {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px 26px;
+}
+.slide[data-layout="explain"] .cols:has(.explain-figure:empty) .note-item {
+  padding: 14px 16px;
+  background: var(--bg-soft, #efeee7);
+  border-top: 3px solid var(--accent, #17574e);
+  border-radius: 4px;
+}
+.slide[data-layout="explain"] .cols:has(.explain-figure:empty) .note-body .note-text {
+  font-size: calc(21px * var(--page-scale, 1));
+  line-height: 1.52;
+}`;
+
 /**
  * 初次生成后的硬兜底（绝不将内容页字号缩到 18px 以下）：
  * 1. 保真短文本页：严格按槽位几何预算裁剪超长文本，防止固定高度框溢出；
- * 2. 弹性内容页：字段遵守上限；若数组条目超出页型安全容量或整页文本过密，自动拆分为两页弹性页（标题 + 标题（续））。
+ * 2. 弹性与内置内容页：保留详实内容，仅在超出安全条数（如 >4 张卡片）时自动均匀拆页，并对高密度页温和缩放 --page-scale（≥0.86）。
  */
 export function enforceHybridBudgetsAndSplit(pages, enrichedPack) {
   const limits = enrichedPack?.limits || {};
   const result = [];
 
-  // 21px 正文在 1280×720 弹性画布中的实测不溢出安全容量
+  // 1280×720 画布安全容量：支持 4 卡 2×2 满屏排版，推导页最多 3 步避免结论裁切，保留详实字数
   const SAFE_ARRAY_CAP = {
-    'elastic-objectives': { key: 'items', maxItems: 4, itemBudget: 44 },
-    'elastic-concept': { key: 'items', maxItems: 3, itemBudget: 48 },
-    'elastic-derive': { key: 'steps', maxItems: 3, itemBudget: 52 },
-    'elastic-example': { key: 'steps', maxItems: 3, itemBudget: 52 },
-    'elastic-summary': { key: 'points', maxItems: 4, itemBudget: 50 },
-    'elastic-homework': { key: 'tasks', maxItems: 4, itemBudget: 52 },
+    'elastic-objectives': { key: 'items', maxItems: 4, itemBudget: 76 },
+    'elastic-concept': { key: 'items', maxItems: 4, itemBudget: 90 },
+    'elastic-derive': { key: 'steps', maxItems: 3, itemBudget: 90 },
+    'elastic-example': { key: 'steps', maxItems: 4, itemBudget: 90 },
+    'elastic-summary': { key: 'points', maxItems: 4, itemBudget: 86 },
+    'elastic-homework': { key: 'tasks', maxItems: 4, itemBudget: 140 },
+    'objectives': { key: 'items', maxItems: 4, itemBudget: 76 },
+    'concept': { key: 'items', maxItems: 4, itemBudget: 90 },
+    'derive': { key: 'steps', maxItems: 3, itemBudget: 90 },
+    'example': { key: 'steps', maxItems: 4, itemBudget: 90 },
+    'summary': { key: 'points', maxItems: 4, itemBudget: 86 },
+    'explain': { key: 'points', maxItems: 4, itemBudget: 90 },
+    'homework': { key: 'tasks', maxItems: 4, itemBudget: 140 },
+  };
+
+  // 估算单页有效正文体量（不含讲稿/元数据），高密度页温和缩放 --page-scale（保持正文 ≥ 18.5px）
+  const applyGentleScale = (p) => {
+    if (p.css && /--page-scale/.test(p.css)) return p;
+    let total = 0;
+    for (const [k, v] of Object.entries(p)) {
+      if (['layout', 'notes', 'textbookPages', 'fidelityLayout', 'elasticLayout', 'anim', 'stagger', 'speed', 'css', 'background', 'veil', 'theme', 'img', 'svg'].includes(k)) continue;
+      if (typeof v === 'string') total += length(v);
+      else if (Array.isArray(v)) {
+        for (const row of v) {
+          if (typeof row === 'string') total += length(row);
+          else if (row && typeof row === 'object') {
+            for (const rv of Object.values(row)) if (typeof rv === 'string') total += length(rv);
+          }
+        }
+      }
+    }
+    const scale = total > 340 ? 0.90 : total > 260 ? 0.94 : 1;
+    if (scale < 1) {
+      p.css = (p.css ? p.css + '\n' : '') + `:scope { --page-scale: ${scale}; }`;
+    }
+    return p;
   };
 
   for (const page of pages) {
@@ -222,11 +375,13 @@ export function enforceHybridBudgetsAndSplit(pages, enrichedPack) {
       continue;
     }
 
-    // 1) 保真页：按几何算出的 slotSpecs.max 严格守住短框
+    // 1) 保真页：按几何算出的 slotSpecs.max 严格守住短框，防止绝对定位框换行重叠
     if (!String(page.layout).startsWith('elastic-') && spec.slotSpecs) {
       const next = { ...page };
       for (const slot of spec.slots || []) {
-        const max = spec.slotSpecs[slot]?.max;
+        const sSpec = spec.slotSpecs[slot];
+        const rawMax = sSpec?.max;
+        const max = rawMax && sSpec?.box?.lines === 1 ? Math.max(2, Math.floor(rawMax * 0.9)) : rawMax;
         if (max && typeof next[slot] === 'string' && length(next[slot]) > max) {
           next[slot] = shorten(next[slot], max, slot);
         }
@@ -235,16 +390,25 @@ export function enforceHybridBudgetsAndSplit(pages, enrichedPack) {
       continue;
     }
 
-    // 2) 弹性内容页：先约束单字段长度，再检查条目容量，超容量自动拆页（保持字号 >= 18px）
+    // 2) 弹性与内置内容页：先约束单字段长度，再检查条目容量，超容量自动均匀拆页并温和缩放高密度页（保持字号 >= 18px）
     const copy = structuredClone(page);
+    const rule = SAFE_ARRAY_CAP[copy.layout];
     for (const [k, v] of Object.entries(copy)) {
       if (['layout', 'notes', 'fidelityLayout', 'elasticLayout', 'anim', 'stagger', 'speed', 'css', 'background', 'veil'].includes(k)) continue;
-      if (typeof v === 'string' && limits[k] && k !== 'formula' && length(v) > limits[k]) {
-        copy[k] = shorten(v, limits[k], k);
+      if (typeof v === 'string' && limits[k] && k !== 'formula') {
+        // 含 $...$ LaTeX 公式的标题/导语按可见字符估算，避免把 \sin / ^2 算进字数后把末尾汉字裁断
+        const visualLen = v.includes('$')
+          ? length(v.replace(/\$\$?([^$]+)\$\$?/g, (_, tex) => tex.replace(/\\[a-zA-Z]+/g, 'x').replace(/[{}^_\s]/g, '')))
+          : length(v);
+        if (visualLen > limits[k]) {
+          copy[k] = shorten(v, limits[k], k);
+        }
       } else if (Array.isArray(v)) {
+        const isManagedTextArr = rule && k === rule.key;
         for (const row of v) {
           if (!row || typeof row !== 'object') continue;
           for (const [rk, rv] of Object.entries(row)) {
+            if (isManagedTextArr && rk === 'text') continue;
             if (typeof rv === 'string' && limits[rk] && length(rv) > limits[rk]) {
               row[rk] = shorten(rv, limits[rk], rk);
             }
@@ -253,17 +417,16 @@ export function enforceHybridBudgetsAndSplit(pages, enrichedPack) {
       }
     }
 
-    if (copy.layout === 'elastic-compare') {
+    if (copy.layout === 'elastic-compare' || copy.layout === 'compare') {
       for (const side of ['left', 'right']) {
         if (Array.isArray(copy[side]?.items) && copy[side].items.length > 3) {
           copy[side].items = copy[side].items.slice(0, 3);
         }
       }
-      result.push(copy);
+      result.push(applyGentleScale(copy));
       continue;
     }
 
-    const rule = SAFE_ARRAY_CAP[copy.layout];
     if (rule && Array.isArray(copy[rule.key])) {
       const arr = copy[rule.key];
       for (const item of arr) {
@@ -272,8 +435,10 @@ export function enforceHybridBudgetsAndSplit(pages, enrichedPack) {
         }
       }
       if (arr.length > rule.maxItems) {
-        for (let offset = 0; offset < arr.length; offset += rule.maxItems) {
-          const chunk = arr.slice(offset, offset + rule.maxItems);
+        const pageCount = Math.ceil(arr.length / rule.maxItems);
+        const chunkSize = Math.ceil(arr.length / pageCount);
+        for (let offset = 0; offset < arr.length; offset += chunkSize) {
+          const chunk = arr.slice(offset, offset + chunkSize);
           const part = structuredClone(copy);
           part[rule.key] = chunk;
           if (offset > 0) {
@@ -283,18 +448,19 @@ export function enforceHybridBudgetsAndSplit(pages, enrichedPack) {
             delete part.stem;
             delete part.notes;
           }
-          if (offset + rule.maxItems < arr.length) {
+          if (offset + chunkSize < arr.length) {
             delete part.answer;
             delete part.conclusion;
             delete part.closing;
+            delete part.note;
           }
-          result.push(part);
+          result.push(applyGentleScale(part));
         }
         continue;
       }
     }
 
-    result.push(copy);
+    result.push(applyGentleScale(copy));
   }
 
   return result;
@@ -335,5 +501,6 @@ export function buildTemplateSkinCss(rawPack, rootDir = ROOT, fallbackPalette = 
       motifRule = `\n:root { --ck-skin-motif: url("data:image/${ext};base64,${b64}"); }`;
     }
   }
-  return (base + motifRule).trim();
+  const overlapGuard = `\n.pptx-slide > div { overflow: hidden; word-break: break-word; }\n.pptx-slide p { line-height: 1.22; margin: 0; }`;
+  return (base + motifRule + overlapGuard).trim();
 }

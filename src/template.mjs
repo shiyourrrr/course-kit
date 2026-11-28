@@ -103,8 +103,8 @@ function expand(frag, ctx, prefix = '', annotate = false) {
     const value = lookup(ctx, name);
     const rendered = isRaw ? (value === undefined || value === null ? '' : String(value)) : renderValue(value);
     const plain = typeof value === 'string' || typeof value === 'number';
-    if (annotate && !isRaw && plain && String(value) !== '' && name !== '.' && !name.startsWith('@')) {
-      out += '<span data-ck-f="' + escapeAttr(joinFieldPath(prefix, name)) + '">' + rendered + '</span>';
+    if (annotate && !isRaw && plain && name !== '.' && !name.startsWith('@')) {
+      out += '<span data-ck-f="' + escapeAttr(joinFieldPath(prefix, name)) + '" data-ck-source="' + escapeAttr(value) + '">' + rendered + '</span>';
     } else {
       out += rendered;
     }

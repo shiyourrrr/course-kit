@@ -38,6 +38,34 @@ export async function saveQuestionSheet(dir, markdown) {
   }
 }
 
+function parseSheetMeta(markdown) {
+  const m = String(markdown || '').match(/<!--\s*ck-meta:\s*(\{[\s\S]*?\})\s*-->/);
+  if (!m) return {};
+  try {
+    const obj = JSON.parse(m[1]);
+    return obj && typeof obj === 'object' ? obj : {};
+  } catch {
+    return {};
+  }
+}
+
+function summarizeTypes(questions = []) {
+  const byType = {};
+  for (const q of questions) {
+    const t = String(q.type || '其他').trim() || '其他';
+    byType[t] = (byType[t] || 0) + 1;
+  }
+  return byType;
+}
+
+export async function deleteQuestionSheet(dir, filename) {
+  if (typeof filename !== 'string' || !/\.md$/i.test(filename) || /[\\/]/.test(filename) || filename.startsWith('.')) {
+    throw Error('题单文件名无效');
+  }
+  await fs.unlink(path.join(dir, filename));
+  return { ok: true, filename };
+}
+
 export async function listQuestionBank(dir) {
   let entries;
   try { entries = await fs.readdir(dir, {withFileTypes:true}); }
@@ -51,7 +79,21 @@ export async function listQuestionBank(dir) {
     const file = path.join(dir, entry.name);
     const [markdown, stat] = await Promise.all([fs.readFile(file, 'utf8'), fs.stat(file)]);
     const {title, questions} = parseQuestionMarkdown(markdown, path.parse(entry.name).name);
-    result.push({filename:entry.name, title, count:questions.length, modified:stat.mtime.toISOString()});
+    const meta = parseSheetMeta(markdown);
+    const byType = summarizeTypes(questions);
+    const cleanTopic = String(meta.topic || title || '').replace(/\s*[·\-—]\s*(题单|试卷|练习|作业).*$/, '').trim();
+    result.push({
+      filename: entry.name,
+      title,
+      count: questions.length,
+      modified: stat.mtime.toISOString(),
+      byType,
+      types: Object.keys(byType),
+      topic: cleanTopic,
+      grade: String(meta.grade || '').trim(),
+      difficulty: String(meta.difficulty || '').trim(),
+      source: String(meta.source || '').trim() || 'manual',
+    });
   }
   return result.sort((a,b) => b.modified.localeCompare(a.modified));
 }

@@ -46,6 +46,9 @@
     );
 
   function resetAnim(slide) {
+    /* grouped builds */
+    slide._buildStep = 0;
+    /* end grouped builds */
     slide.querySelectorAll('.in').forEach((el) => el.classList.remove('in'));
     anims(slide).forEach((el) => { el.style.transitionDelay = ''; });
   }
@@ -88,13 +91,18 @@
   function revealNextBuild(slide) {
     /* grouped builds */
     if (slide.hasAttribute('data-build-groups')) {
-      const pending = builds(slide).filter(el => !el.classList.contains('in'));
+      const all = builds(slide);
+      const pending = all.filter(el => !el.classList.contains('in'));
       if (!pending.length) return false;
-      const first = Number(pending[0].dataset.build);
+      const maxStep = Math.max(...all.map(el => Number(el.dataset.build) || 1));
+      const nextStep = (slide._buildStep || 0) + 1;
+      if (nextStep > maxStep) return false;
+      slide._buildStep = nextStep;
       for (const el of pending) {
-        if (Number(el.dataset.build) !== first) break;
-        el.style.transitionDelay = '0ms';
-        el.classList.add('in');
+        if ((Number(el.dataset.build) || 1) <= nextStep) {
+          el.style.transitionDelay = '0ms';
+          el.classList.add('in');
+        }
       }
       return true;
     }
@@ -107,6 +115,9 @@
   }
 
   function revealAllBuilds(slide) {
+    /* grouped builds */
+    slide._buildStep = Infinity;
+    /* end grouped builds */
     builds(slide).forEach((el) => el.classList.add('in'));
   }
 
