@@ -3791,10 +3791,9 @@ initTemplateLibrary({
 });
 
 const tour = createTour({
-  onBeforeStep: (step) => {
-    // 若引导步骤指向侧边栏按钮而侧栏当前被收起，自动展开侧栏以免目标不可见
-    if ((step.selector === '#generate' || step.selector === '#books') && document.body.classList.contains('side-collapsed')) {
-      $('sideToggle')?.click();
+  onBeforeStep: () => {
+    if (document.body.classList.contains('in-launchpad')) {
+      launchpad.hide();
     }
   },
 });
